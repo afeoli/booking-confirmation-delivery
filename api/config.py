@@ -38,6 +38,7 @@ class Config:
     jitter_ms: int = 250
     ack_timeout_ms: int = 1000
     lease_ms: int = 5000
+    max_concurrent_sends: int = 8
     send_timeout_s: float = 2.0
     worker_enabled: bool = True
     log_level: str = "INFO"
@@ -54,6 +55,7 @@ class Config:
             jitter_ms=_env_int("JITTER_MS", cls.jitter_ms),
             ack_timeout_ms=_env_int("ACK_TIMEOUT_MS", cls.ack_timeout_ms),
             lease_ms=_env_int("LEASE_MS", cls.lease_ms),
+            max_concurrent_sends=_env_int("MAX_CONCURRENT_SENDS", cls.max_concurrent_sends),
             send_timeout_s=_env_float("SEND_TIMEOUT_S", cls.send_timeout_s),
             worker_enabled=_env_bool("WORKER_ENABLED", cls.worker_enabled),
             log_level=os.environ.get("LOG_LEVEL", cls.log_level),

@@ -283,3 +283,136 @@ def test_worker_loop_retries_until_ack_with_stable_message_id(tmp_path):
         assert [m["attempt"] for m in sent] == [1, 2]
 
     asyncio.run(scenario())
+
+
+def _is_delivered(store, reservation_id):
+    async def check():
+        return (await store.read())["bookings"][reservation_id]["delivery"]["status"] == "DELIVERED"
+
+    return check
+
+
+def test_stale_attempt_does_not_clear_newer_lease_on_success(tmp_path):
+    async def scenario():
+        store, now = await make_store(tmp_path, [("R1", "a@example.com", "AAAAA", 0)])
+        first = await claim_one_due(store, "w1", BASE_CFG, now=now)
+        assert first["delivery"]["attempts"] == 1
+        later = now + timedelta(milliseconds=BASE_CFG.lease_ms + 1)
+        second = await claim_one_due(store, "w2", BASE_CFG, now=later)
+        assert second["delivery"]["attempts"] == 2
+        active = (await store.read())["bookings"]["R1"]["delivery"]
+        assert active["leaseOwner"] == "w2"
+
+        # w1's slow send finally returns after its lease expired; w2 still owns the claim.
+        outcome = await deliver_once(store, FakeClient(status_code=200), BASE_CFG, first, now_fn=lambda: later)
+        assert outcome == "stale_attempt"
+        delivery = (await store.read())["bookings"]["R1"]["delivery"]
+        assert delivery["status"] == "IN_FLIGHT"
+        assert delivery["attempts"] == 2
+        assert delivery["leaseOwner"] == "w2"
+        assert delivery["leaseUntil"] == active["leaseUntil"]
+        assert delivery["nextAttemptAt"] == active["nextAttemptAt"]
+        assert delivery["lastError"] is None
+
+    asyncio.run(scenario())
+
+
+def test_stale_attempt_does_not_write_error_on_failure(tmp_path):
+    async def scenario():
+        store, now = await make_store(tmp_path, [("R1", "a@example.com", "AAAAA", 0)])
+        first = await claim_one_due(store, "w1", BASE_CFG, now=now)
+        later = now + timedelta(milliseconds=BASE_CFG.lease_ms + 1)
+        await claim_one_due(store, "w2", BASE_CFG, now=later)
+        active = (await store.read())["bookings"]["R1"]["delivery"]
+
+        outcome = await deliver_once(store, FakeClient(status_code=503), BASE_CFG, first, now_fn=lambda: later)
+        assert outcome == "stale_attempt"
+        delivery = (await store.read())["bookings"]["R1"]["delivery"]
+        assert delivery["status"] == "IN_FLIGHT"
+        assert delivery["leaseOwner"] == "w2"
+        assert delivery["leaseUntil"] == active["leaseUntil"]
+        assert delivery["lastError"] is None  # the new attempt's state is untouched
+
+    asyncio.run(scenario())
+
+
+def test_slow_guest_does_not_block_other_deliveries(tmp_path):
+    async def scenario():
+        store, _ = await make_store(
+            tmp_path,
+            [("R1", "slow@example.com", "AAAAA", -2000), ("R2", "fast@example.com", "BBBBB", 0)],
+        )
+        cfg = Config(
+            base_backoff_ms=10,
+            max_backoff_ms=20,
+            jitter_ms=0,
+            ack_timeout_ms=10,
+            lease_ms=2000,
+            poll_ms=10,
+            send_timeout_s=2.0,
+            guest_url="http://guest.test",
+            log_level="CRITICAL",
+            max_concurrent_sends=8,
+        )
+        stop_event = asyncio.Event()
+        r1_started = asyncio.Event()
+
+        class MixedClient:
+            async def post(self, url, json=None, timeout=None):
+                if json["reservationId"] == "R1":
+                    r1_started.set()
+                    await asyncio.sleep(0.5)  # one hanging guest
+                    return FakeResponse(503)
+                await store.mutate(
+                    lambda state: acknowledge(state, "BBBBB", json["messageId"], "R2", "ack", utcnow())
+                )
+                return FakeResponse(200)
+
+        task = asyncio.create_task(delivery_loop(store, MixedClient(), cfg, stop_event, worker_id="w-test"))
+        await wait_until(lambda: r1_started.is_set(), timeout=1, what="slow send to start")
+        # R2 must complete while R1's send is still hanging.
+        await wait_until(_is_delivered(store, "R2"), timeout=0.3, what="R2 delivered while R1 hangs")
+        r1 = (await store.read())["bookings"]["R1"]["delivery"]
+        assert r1["status"] == "IN_FLIGHT", "R1 should still be sending when R2 is delivered"
+        stop_event.set()
+        await asyncio.wait_for(task, timeout=3)
+
+    asyncio.run(scenario())
+
+
+def test_worker_bounds_concurrent_sends(tmp_path):
+    async def scenario():
+        codes = ["AAAAA", "BBBBB", "CCCCC", "DDDDD", "EEEEE"]
+        specs = [(f"R{i}", f"g{i}@example.com", code, 0) for i, code in enumerate(codes)]
+        store, _ = await make_store(tmp_path, specs)
+        cfg = Config(
+            base_backoff_ms=1000,
+            max_backoff_ms=2000,
+            jitter_ms=0,
+            ack_timeout_ms=5000,
+            lease_ms=2000,
+            poll_ms=5,
+            send_timeout_s=2.0,
+            guest_url="http://guest.test",
+            log_level="CRITICAL",
+            max_concurrent_sends=2,
+        )
+        stop_event = asyncio.Event()
+        state = {"active": 0, "peak": 0, "done": 0}
+
+        class CountingClient:
+            async def post(self, url, json=None, timeout=None):
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+                await asyncio.sleep(0.05)
+                state["active"] -= 1
+                state["done"] += 1
+                return FakeResponse(200)
+
+        task = asyncio.create_task(delivery_loop(store, CountingClient(), cfg, stop_event, worker_id="w-test"))
+        await wait_until(lambda: state["done"] >= 5, timeout=3, what="all five sends to run")
+        stop_event.set()
+        await asyncio.wait_for(task, timeout=3)
+        assert state["peak"] == 2, f"expected the semaphore to hold the peak at 2, saw {state['peak']}"
+
+    asyncio.run(scenario())

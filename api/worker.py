@@ -86,6 +86,7 @@ async def deliver_once(
     Returns the outcome label: awaiting_ack | retry_scheduled | already_delivered | booking_missing.
     """
     delivery = claimed["delivery"]
+    claimed_attempt = delivery["attempts"]  # fence: the attempt this send belongs to
     message = {
         "messageId": delivery["messageId"],
         "deliveryId": delivery["deliveryId"],
@@ -116,6 +117,10 @@ async def deliver_once(
         record = booking["delivery"]
         if record["status"] == "DELIVERED":
             return "already_delivered"  # ACK won the race; never overwrite it
+        if record["attempts"] != claimed_attempt:
+            # A newer claim owns this delivery (our send outlived its lease):
+            # leave its lease and state alone.
+            return "stale_attempt"
         record["status"] = "PENDING"
         record["leaseUntil"] = None
         record["leaseOwner"] = None
@@ -158,21 +163,50 @@ async def delivery_loop(
     worker_id: str | None = None,
 ) -> None:
     worker_id = worker_id or f"worker-{os.getpid()}-{os.urandom(4).hex()}"
-    log.info("worker_started worker=%s guest_url=%s", worker_id, cfg.guest_url)
+    semaphore = asyncio.Semaphore(max(1, cfg.max_concurrent_sends))
+    in_flight: set[asyncio.Task] = set()
+    log.info(
+        "worker_started worker=%s guest_url=%s max_concurrent_sends=%s",
+        worker_id,
+        cfg.guest_url,
+        cfg.max_concurrent_sends,
+    )
     if status is not None:
         status["workerId"] = worker_id
+
+    async def send(claimed: dict) -> None:
+        try:
+            await deliver_once(store, client, cfg, claimed)
+        finally:
+            semaphore.release()
+
+    def send_done(task: asyncio.Task) -> None:
+        in_flight.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            log.error("send_task_failed worker=%s error=%r", worker_id, task.exception())
+
     while not stop_event.is_set():
         if status is not None:
             status["lastTickAt"] = to_iso(utcnow())
         try:
+            if semaphore.locked():
+                # Every send slot is busy: wait for one to free up instead of claiming more.
+                await _wait(stop_event, cfg.poll_ms / 1000.0)
+                continue
             claimed = await claim_one_due(store, worker_id, cfg)
             if claimed is None:
                 await _wait(stop_event, cfg.poll_ms / 1000.0)
                 continue
-            await deliver_once(store, client, cfg, claimed)
+            await semaphore.acquire()
+            task = asyncio.create_task(send(claimed))
+            in_flight.add(task)
+            task.add_done_callback(send_done)
         except asyncio.CancelledError:
             raise
         except Exception:
             log.exception("worker_iteration_failed")
             await _wait(stop_event, max(cfg.poll_ms, 250) / 1000.0)
+
+    if in_flight:  # drain sends that are still in flight on shutdown
+        await asyncio.gather(*list(in_flight), return_exceptions=True)
     log.info("worker_stopped worker=%s", worker_id)

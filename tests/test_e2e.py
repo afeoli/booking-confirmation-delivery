@@ -5,6 +5,7 @@ with millisecond timings, and drives the failure scenarios from the README.
 """
 import asyncio
 import json
+import time
 
 import httpx
 
@@ -341,3 +342,63 @@ async def _all_delivered(cluster, expected):
     state = cluster.read_api_store()
     delivered = [b for b in state["bookings"].values() if b["delivery"]["status"] == "DELIVERED"]
     return len(delivered) == expected
+
+
+def test_slow_ack_retries_without_duplicating_the_inbox(tmp_path):
+    async def scenario():
+        cluster = Cluster(tmp_path)
+        await cluster.start()
+        try:
+            await cluster.simulate(ackDelayMs=300)
+            await cluster.create("R800", "gina@example.com")
+            # /messages returns 200 immediately, so the worker retries after ack_timeout
+            await wait_until(
+                lambda: _attempts_at_least(cluster, "R800", 2),
+                timeout=5,
+                what="retry while the delayed ACK is still on its way",
+            )
+            await wait_until(lambda: cluster.is_delivered("R800"), timeout=5, what="late ACK to mark DELIVERED")
+            inbox = await cluster.invoice()
+            assert inbox["count"] == 1
+            assert inbox["messages"][0]["duplicateDeliveries"] >= 1
+            delivery = await cluster.delivery("R800")
+            assert delivery["attempts"] >= 2
+            assert delivery["ackedAt"] is not None
+        finally:
+            await cluster.stop()
+
+    run(scenario())
+
+
+def test_guest_messages_returns_before_the_delayed_ack(tmp_path):
+    async def scenario():
+        cluster = Cluster(tmp_path)
+        await cluster.start()
+        try:
+            await cluster.create("R900", "hugo@example.com")
+            await wait_until(lambda: cluster.is_delivered("R900"), timeout=5, what="normal delivery")
+            code = await cluster.code_for("R900")
+            await cluster.simulate(ackDelayMs=600)
+
+            started = time.monotonic()
+            response = await cluster.guest.post(
+                "/messages",
+                json={
+                    "messageId": "manual-duplicate-1",
+                    "deliveryId": "manual",
+                    "confirmationCode": code,
+                    "reservationId": "R900",
+                    "attempt": 1,
+                },
+            )
+            elapsed = time.monotonic() - started
+            assert response.status_code == 200
+            assert response.json() == {"received": True, "duplicate": True}
+            assert elapsed < 0.3, f"/messages waited {elapsed:.2f}s on the 600 ms ACK callback"
+            inbox = await cluster.invoice()
+            assert inbox["count"] == 1  # secondary guard: same code is not stored twice
+            assert inbox["messages"][0]["duplicateDeliveries"] >= 1
+        finally:
+            await cluster.stop()
+
+    run(scenario())

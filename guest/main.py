@@ -67,10 +67,16 @@ def create_guest_app(cfg: GuestConfig | None = None) -> FastAPI:
         app.state.store = store
         app.state.config = cfg
         app.state.client = client
+        app.state.ack_tasks = set()
         log.info("guest_started data_file=%s api_url=%s", cfg.data_file, cfg.api_url)
         try:
             yield
         finally:
+            pending = list(app.state.ack_tasks)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
             await client.aclose()
             log.info("guest_stopped")
 
@@ -100,12 +106,29 @@ def create_guest_app(cfg: GuestConfig | None = None) -> FastAPI:
             result["duplicate"],
             result["inboxCount"],
         )
-        if not settings["dropAck"]:
-            await send_ack(
-                request.app.state.client, request.app.state.config, message, settings["ackDelayMs"]
-            )
-        else:
+        if settings["dropAck"]:
             log.info("ack_dropped_by_fault_switch messageId=%s", message.messageId)
+        else:
+            # Send the ACK after the 200: never await it here. An awaited ACK makes the
+            # /messages latency include the guest's own callback, so ackDelayMs would
+            # delay the delivery response and look like a send timeout to the worker.
+            task = asyncio.create_task(
+                send_ack(
+                    request.app.state.client,
+                    request.app.state.config,
+                    message,
+                    settings["ackDelayMs"],
+                )
+            )
+            tasks = request.app.state.ack_tasks
+            tasks.add(task)
+
+            def ack_done(done: asyncio.Task, _tasks=tasks) -> None:
+                _tasks.discard(done)
+                if not done.cancelled() and done.exception() is not None:
+                    log.error("ack_task_failed error=%r", done.exception())
+
+            task.add_done_callback(ack_done)
         return MessageReceipt(received=True, duplicate=result["duplicate"])
 
     @app.get("/inbox")
