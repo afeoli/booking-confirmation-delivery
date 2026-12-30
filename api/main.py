@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -87,6 +88,8 @@ def initial_state() -> dict:
 
 def create_app(cfg: Config | None = None) -> FastAPI:
     cfg = cfg or load_config()
+    if cfg.require_ops_key and not cfg.ops_key:
+        raise RuntimeError("REQUIRE_OPS_KEY=1 requires OPS_API_KEY to be set")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -322,8 +325,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         summary="Operator metrics snapshot",
         description=(
             "Delivery counts, an attempts histogram (1 / 2-5 / 6-20 / 21+), nearest-rank "
-            "time-to-ack percentiles (p50, p95), and per-process worker counters (ticks, "
-            "transport failures)."
+            "time-to-ack percentiles (p50, p95, p99), retained attempt-log entries, and "
+            "per-process worker counters (ticks, transport failures)."
         ),
         responses={401: {"description": "Missing or invalid operator key (only when OPS_API_KEY is set)."}},
     )
@@ -344,7 +347,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         summary="Health and counters",
         description=(
             "Liveness plus booking/delivery counters (including needsAttention), oldest pending "
-            "age and the worker's last poll tick. Not behind the operator key."
+            "age, whether the worker has ticked within a recent budget (workerHealthy; true when "
+            "the worker is disabled), storeReadable and storeWritable. Not behind the operator key."
         ),
     )
     async def health(request: Request) -> HealthResponse:
@@ -354,7 +358,16 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         age_ms = None
         if oldest is not None:
             age_ms = max(0, int((utcnow() - parse_iso(oldest)).total_seconds() * 1000))
+        cfg = request.app.state.config
         status = request.app.state.worker_status
+        now = utcnow()
+        tick_at = status["lastTickAt"]
+        tick_age_ms = None if tick_at is None else int((now - parse_iso(tick_at)).total_seconds() * 1000)
+        tick_budget_ms = max(3000, 5 * cfg.poll_ms)
+        worker_healthy = (not cfg.worker_enabled) or (
+            bool(status["running"]) and tick_age_ms is not None and tick_age_ms <= tick_budget_ms
+        )
+        data_dir = Path(cfg.data_file).resolve().parent
         return HealthResponse(
             status="ok",
             bookings=summary["bookings"],
@@ -364,7 +377,10 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             needsAttention=summary["needsAttention"],
             oldestPendingAgeMs=age_ms,
             workerRunning=bool(status["running"]),
+            workerHealthy=worker_healthy,
             workerLastTickAt=status["lastTickAt"],
+            storeReadable=True,
+            storeWritable=os.access(data_dir, os.W_OK),
         )
 
     @app.post(

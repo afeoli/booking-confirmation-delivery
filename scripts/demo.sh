@@ -96,15 +96,28 @@ start_api() {
   wait_http "$API/health"
 }
 
+stop_pid() { # pid — TERM children and the process, wait up to 3s, then KILL
+  local pid=$1 i
+  [[ -n "$pid" ]] || return 0
+  pkill -TERM -P "$pid" 2>/dev/null || true
+  kill -TERM "$pid" 2>/dev/null || true
+  for i in $(seq 1 30); do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.1
+  done
+  pkill -KILL -P "$pid" 2>/dev/null || true
+  kill -KILL "$pid" 2>/dev/null || true
+}
+
 stop_api() {
-  kill "$API_PID" 2>/dev/null || true
+  stop_pid "$API_PID"
   wait "$API_PID" 2>/dev/null || true
   API_PID=""
 }
 
 cleanup() {
-  [[ -n "$API_PID" ]] && kill "$API_PID" 2>/dev/null || true
-  [[ -n "$GUEST_PID" ]] && kill "$GUEST_PID" 2>/dev/null || true
+  stop_pid "$API_PID"
+  stop_pid "$GUEST_PID"
   wait 2>/dev/null || true
 }
 trap cleanup EXIT

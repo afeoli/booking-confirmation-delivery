@@ -241,15 +241,18 @@ def collect_metrics(state: dict, worker_status: dict, attention_after_attempts: 
         if b["delivery"]["ackedAt"] is not None
     ]
     summary = summarize(state, attention_after_attempts)
+    log_entries = sum(len(b["delivery"].get("attemptLog", [])) for b in bookings)
     return {
         "pending": summary["pending"],
         "inFlight": summary["inFlight"],
         "delivered": summary["delivered"],
         "needsAttention": summary["needsAttention"],
         "attempts": buckets,
+        "attemptLogEntries": log_entries,
         "timeToAckMs": {
             "p50": None if not ack_ms else round(percentile(ack_ms, 50), 1),
             "p95": None if not ack_ms else round(percentile(ack_ms, 95), 1),
+            "p99": None if not ack_ms else round(percentile(ack_ms, 99), 1),
         },
         "workerTicks": int(worker_status.get("ticks", 0)),
         "workerLastTickAt": worker_status.get("lastTickAt"),

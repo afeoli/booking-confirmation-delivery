@@ -45,6 +45,7 @@ class Config:
     shutdown_drain_s: float = 8.0
     rate_limit_per_minute: int = 120
     ops_key: str | None = None
+    require_ops_key: bool = False
     worker_enabled: bool = True
     log_level: str = "INFO"
 
@@ -67,6 +68,7 @@ class Config:
             shutdown_drain_s=_env_float("SHUTDOWN_DRAIN_S", cls.shutdown_drain_s),
             rate_limit_per_minute=_env_int("RATE_LIMIT_PER_MINUTE", cls.rate_limit_per_minute),
             ops_key=(os.environ.get("OPS_API_KEY") or None),
+            require_ops_key=_env_bool("REQUIRE_OPS_KEY", cls.require_ops_key),
             worker_enabled=_env_bool("WORKER_ENABLED", cls.worker_enabled),
             log_level=os.environ.get("LOG_LEVEL", cls.log_level),
         )

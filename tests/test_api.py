@@ -284,6 +284,8 @@ def test_health_counts_reflect_delivery_state(tmp_path):
             health = (await client.get("/health")).json()
             assert health["pending"] == 1 and health["delivered"] == 1 and health["inFlight"] == 0
             assert health["needsAttention"] == 0
+            assert health["storeReadable"] is True and health["storeWritable"] is True
+            assert health["workerHealthy"] is True  # worker disabled -> not unhealthy
 
     asyncio.run(scenario())
 
@@ -461,6 +463,10 @@ def test_openapi_document_is_complete_and_tagged(tmp_path):
                 assert name in schemas, name
             assert "ackSecret" in schemas["AckRequest"]["properties"]
             assert "attemptLog" in schemas["DeliveryRecord"]["properties"]
+            # strict body validation is visible in the schema, not only in code
+            assert schemas["BookingRequest"]["additionalProperties"] is False
+            assert schemas["AckRequest"]["additionalProperties"] is False
+            assert spec["paths"]["/bookings"]["get"].get("parameters") is None  # plain list, no filters
             assert schemas["BookingRequest"]["examples"] == [{"reservationId": "R123", "guest": "ana@example.com"}]
             code_param = paths["/{code}"]["get"]["parameters"][0]
             assert code_param["name"] == "code" and code_param["in"] == "path" and code_param["required"] is True
@@ -576,8 +582,10 @@ def test_metrics_snapshot_counts_and_percentiles(tmp_path):
             assert metrics["pending"] == 1 and metrics["delivered"] == 1 and metrics["inFlight"] == 0
             assert metrics["needsAttention"] == 0
             assert metrics["attempts"] == {"1": 2, "2-5": 0, "6-20": 0, "21+": 0}
+            assert set(metrics["timeToAckMs"]) == {"p50", "p95", "p99"}
             assert metrics["timeToAckMs"]["p50"] is not None
-            assert metrics["timeToAckMs"]["p50"] <= metrics["timeToAckMs"]["p95"]
+            assert metrics["timeToAckMs"]["p50"] <= metrics["timeToAckMs"]["p95"] <= metrics["timeToAckMs"]["p99"]
+            assert metrics["attemptLogEntries"] == 0
             assert metrics["workerTicks"] == 0 and metrics["transportFailures"] == 0
 
     asyncio.run(scenario())
@@ -604,5 +612,46 @@ def test_needs_attention_is_computed_from_attempts(tmp_path):
             assert listing["R2"]["needsAttention"] is False  # delivered is never flagged
             assert (await client.get("/health")).json()["needsAttention"] == 1
             assert (await client.get("/metrics")).json()["needsAttention"] == 1
+
+    asyncio.run(scenario())
+
+
+def test_unknown_json_fields_are_rejected(tmp_path):
+    async def scenario():
+        async with asgi_client(create_app(make_cfg(tmp_path))) as client:
+            posted = await client.post(
+                "/bookings", json={"reservationId": "R1", "guest": "ana@example.com", "extra": 1}
+            )
+            assert posted.status_code == 422
+            detail = posted.json()["detail"]
+            assert any(err["type"] == "extra_forbidden" and err["loc"][-1] == "extra" for err in detail)
+            assert store_json(tmp_path)["bookings"] == {}  # nothing persisted
+
+            assert (await create(client, "R1")).status_code == 202
+            stored = store_json(tmp_path)["bookings"]["R1"]
+            acked = await client.post(
+                f"/confirmations/{stored['confirmationCode']}/ack",
+                json={
+                    **ack_payload("R1", stored["delivery"]["messageId"], ack_secret=stored["delivery"]["ackSecret"]),
+                    "extra": True,
+                },
+            )
+            assert acked.status_code == 422
+
+    asyncio.run(scenario())
+
+
+def test_require_ops_key_fails_fast_and_locks_routes(tmp_path):
+    import pytest
+
+    with pytest.raises(RuntimeError, match="REQUIRE_OPS_KEY=1 requires OPS_API_KEY"):
+        create_app(make_cfg(tmp_path, require_ops_key=True))
+
+    async def scenario():
+        cfg = make_cfg(tmp_path, require_ops_key=True, ops_key="k1")
+        async with asgi_client(create_app(cfg)) as client:
+            assert (await client.get("/bookings")).status_code == 401
+            assert (await client.get("/bookings", headers={"x-ops-key": "k1"})).status_code == 200
+            assert (await client.get("/health")).status_code == 200
 
     asyncio.run(scenario())

@@ -14,7 +14,8 @@ def _trim(value: object) -> object:
 
 class BookingRequest(BaseModel):
     model_config = ConfigDict(
-        json_schema_extra={"examples": [{"reservationId": "R123", "guest": "ana@example.com"}]}
+        extra="forbid",
+        json_schema_extra={"examples": [{"reservationId": "R123", "guest": "ana@example.com"}]},
     )
 
     reservationId: str = Field(
@@ -53,6 +54,7 @@ class BookingDetails(BaseModel):
 
 class AckRequest(BaseModel):
     model_config = ConfigDict(
+        extra="forbid",
         json_schema_extra={
             "examples": [
                 {
@@ -103,7 +105,7 @@ class BookingSummary(BaseModel):
 
 
 class BookingListResponse(BaseModel):
-    count: int
+    count: int = Field(description="Bookings matching the filters (before limit/offset)")
     bookings: list[BookingSummary]
 
 
@@ -151,7 +153,8 @@ class MetricsResponse(BaseModel):
     delivered: int
     needsAttention: int
     attempts: dict[str, int] = Field(description="Bookings by attempts made: 1, 2-5, 6-20, 21+")
-    timeToAckMs: dict[str, float | None] = Field(description="Nearest-rank percentiles of ackedAt - createdAt: p50, p95")
+    attemptLogEntries: int = Field(default=0, description="Total attempt-log entries currently retained across deliveries")
+    timeToAckMs: dict[str, float | None] = Field(description="Nearest-rank percentiles of ackedAt - createdAt: p50, p95, p99")
     workerTicks: int = Field(description="Worker loop iterations since this process started")
     workerLastTickAt: str | None
     transportFailures: int = Field(description="Failed or timed-out sends since this process started")
@@ -176,4 +179,7 @@ class HealthResponse(BaseModel):
     needsAttention: int
     oldestPendingAgeMs: int | None
     workerRunning: bool
+    workerHealthy: bool = Field(description="false when the worker loop has not ticked recently (or is disabled)")
     workerLastTickAt: str | None
+    storeReadable: bool = Field(description="true when the store file was read for this request")
+    storeWritable: bool = Field(description="true when the store directory accepts writes")
