@@ -11,3 +11,7 @@ class Conflict(DomainError):
 
 class NotFound(DomainError):
     """The confirmation code is unknown (mapped to HTTP 404)."""
+
+
+class Unauthorized(DomainError):
+    """The supplied acknowledgement secret does not match (mapped to HTTP 401)."""

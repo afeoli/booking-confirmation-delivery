@@ -41,6 +41,7 @@
         <div class="faults">
           <label class="check"><input type="checkbox" id="f-offline"> <span>offline — return 503, store nothing</span></label>
           <label class="check"><input type="checkbox" id="f-dropAck"> <span>dropAck — store the message, never send the ACK</span></label>
+          <label class="check"><input type="checkbox" id="f-dropMessage"> <span>dropMessage — answer 200 but store nothing (a message lost after a 200)</span></label>
           <label class="field inline">
             <span>ackDelayMs</span>
             <input id="f-ackDelay" type="number" min="0" max="60000" step="100" value="0">

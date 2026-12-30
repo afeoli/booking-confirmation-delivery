@@ -59,14 +59,20 @@ class AckRequest(BaseModel):
                     "messageId": "2d1c6a3a-1d51-4c3e-9a44-3d9a0c9d77b2",
                     "reservationId": "R123",
                     "ackId": "guest-ack-0001",
+                    "ackSecret": "3f9c0a5e7b1d4c28a6e0f2b8d4c79a1e5f3b0c6d8e2a4f7b9c1d3e5f7a9b0c2d",
                 }
             ]
         }
     )
 
-    messageId: str = Field(min_length=1, max_length=100)
-    reservationId: str = Field(min_length=1, max_length=100)
-    ackId: str | None = Field(default=None, max_length=200)
+    messageId: str = Field(min_length=1, max_length=100, description="The delivery's stable messageId")
+    reservationId: str = Field(min_length=1, max_length=100, description="Booking this confirmation belongs to")
+    ackId: str | None = Field(default=None, max_length=200, description="Guest-side acknowledgement id (optional)")
+    ackSecret: str | None = Field(
+        default=None,
+        max_length=200,
+        description="Opaque secret delivered with the message; proves the guest received it. Required for deliveries created with a secret (all of them).",
+    )
 
     @field_validator("messageId", "reservationId", mode="before")
     @classmethod
@@ -90,6 +96,10 @@ class BookingSummary(BaseModel):
     deliveryStatus: str
     attempts: int
     lastError: str | None = None
+    needsAttention: bool = Field(
+        default=False,
+        description="Undelivered and attempts reached ATTENTION_AFTER_ATTEMPTS (computed, not stored)",
+    )
 
 
 class BookingListResponse(BaseModel):
@@ -97,8 +107,20 @@ class BookingListResponse(BaseModel):
     bookings: list[BookingSummary]
 
 
+class AttemptLogEntry(BaseModel):
+    """One send attempt and how it ended."""
+
+    attempt: int = Field(description="Claim number this entry belongs to")
+    outcome: str = Field(description="awaiting_ack or retry_scheduled")
+    at: str = Field(description="When the outcome was recorded, ISO-8601 UTC")
+    error: str | None = Field(default=None, description="Transport error for a failed attempt")
+
+
 class DeliveryRecord(BaseModel):
-    """Durable outbox state of one delivery (the fields the worker reads and writes)."""
+    """Durable outbox state of one delivery (the fields the worker reads and writes).
+
+    The delivery's ackSecret is intentionally not part of this view: it is the guest's secret.
+    """
 
     deliveryId: str
     messageId: str
@@ -110,6 +132,29 @@ class DeliveryRecord(BaseModel):
     ackedAt: str | None = None
     ackId: str | None = None
     lastError: str | None = None
+    attemptLog: list[AttemptLogEntry] = Field(
+        default_factory=list, description="Most recent send outcomes, oldest first (capped at ATTEMPT_LOG_LIMIT)"
+    )
+
+
+class RetryResponse(BaseModel):
+    reservationId: str
+    scheduled: bool = Field(description="true when a pending delivery was made due now")
+    nextAttemptAt: str
+
+
+class MetricsResponse(BaseModel):
+    """Snapshot for the operator endpoint; counters are per process, the rest is derived from the store."""
+
+    pending: int
+    inFlight: int
+    delivered: int
+    needsAttention: int
+    attempts: dict[str, int] = Field(description="Bookings by attempts made: 1, 2-5, 6-20, 21+")
+    timeToAckMs: dict[str, float | None] = Field(description="Nearest-rank percentiles of ackedAt - createdAt: p50, p95")
+    workerTicks: int = Field(description="Worker loop iterations since this process started")
+    workerLastTickAt: str | None
+    transportFailures: int = Field(description="Failed or timed-out sends since this process started")
 
 
 class OperatorBookingDetail(BaseModel):
@@ -128,6 +173,7 @@ class HealthResponse(BaseModel):
     pending: int
     inFlight: int
     delivered: int
+    needsAttention: int
     oldestPendingAgeMs: int | None
     workerRunning: bool
     workerLastTickAt: str | None

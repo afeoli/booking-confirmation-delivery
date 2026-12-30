@@ -40,6 +40,11 @@ class Config:
     lease_ms: int = 5000
     max_concurrent_sends: int = 8
     send_timeout_s: float = 2.0
+    attention_after_attempts: int = 8
+    attempt_log_limit: int = 25
+    shutdown_drain_s: float = 8.0
+    rate_limit_per_minute: int = 120
+    ops_key: str | None = None
     worker_enabled: bool = True
     log_level: str = "INFO"
 
@@ -57,6 +62,11 @@ class Config:
             lease_ms=_env_int("LEASE_MS", cls.lease_ms),
             max_concurrent_sends=_env_int("MAX_CONCURRENT_SENDS", cls.max_concurrent_sends),
             send_timeout_s=_env_float("SEND_TIMEOUT_S", cls.send_timeout_s),
+            attention_after_attempts=_env_int("ATTENTION_AFTER_ATTEMPTS", cls.attention_after_attempts),
+            attempt_log_limit=_env_int("ATTEMPT_LOG_LIMIT", cls.attempt_log_limit),
+            shutdown_drain_s=_env_float("SHUTDOWN_DRAIN_S", cls.shutdown_drain_s),
+            rate_limit_per_minute=_env_int("RATE_LIMIT_PER_MINUTE", cls.rate_limit_per_minute),
+            ops_key=(os.environ.get("OPS_API_KEY") or None),
             worker_enabled=_env_bool("WORKER_ENABLED", cls.worker_enabled),
             log_level=os.environ.get("LOG_LEVEL", cls.log_level),
         )

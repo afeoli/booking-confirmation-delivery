@@ -4,7 +4,9 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-PY=${PY:-.venv/bin/python}
+if [[ -z "${PY:-}" ]]; then
+  if [[ -x .venv/bin/python ]]; then PY=.venv/bin/python; else PY=python3; fi
+fi
 API_PORT=${API_PORT:-3000}
 GUEST_PORT=${GUEST_PORT:-3001}
 DEMO_DIR=${DEMO_DIR:-data/demo}
@@ -169,14 +171,29 @@ say "R300 delivery:    $(delivery_summary R300)"
 say "guest inbox count: $(inbox_count)  (one entry per confirmation)"
 say "R300 inbox entry: $(curl -fsS "$GUEST/inbox" | jq -c '.messages[] | select(.reservationId=="R300") | {confirmationCode, duplicateDeliveries}')"
 
-step "7. Repeated POST for R123 -> 200 replay, same delivery, no second code; different guest -> 409"
+step "7. Message lost behind a 200: guest stores nothing, sends no ACK, worker retries the same messageId"
+request POST "$GUEST/simulate" '{"dropMessage":true}'
+say "guest dropMessage=true"
+request POST "$API/bookings" '{"reservationId":"R350","guest":"frank@example.com"}'
+show
+wait_store "R350 retried after dropped message" 10 '.bookings.R350.delivery.attempts >= 2'
+say "R350 delivery (200s, nothing stored): $(delivery_summary R350)"
+say "guest inbox count: $(inbox_count)   (unchanged: the 200 was empty)"
+request POST "$GUEST/simulate" '{"dropMessage":false}'
+say "guest dropMessage=false"
+wait_store "R350 to be DELIVERED" 15 '.bookings.R350.delivery.status == "DELIVERED"'
+say "R350 delivery:    $(delivery_summary R350)"
+say "guest inbox count: $(inbox_count)"
+say "R350 attemptLog:  $(jq -c '.bookings.R350.delivery.attemptLog' "$STORE")"
+
+step "8. Repeated POST for R123 -> 200 replay, same delivery, no second code; different guest -> 409"
 request POST "$API/bookings" '{"reservationId":"R123","guest":"ana@example.com"}'
 show
 say "bookings in store: $(jq '.bookings | length' "$STORE")   codes in store: $(jq '.codes | length' "$STORE")"
 request POST "$API/bookings" '{"reservationId":"R123","guest":"someone-else@example.com"}'
 show
 
-step "8. API killed while R400 is pending; restart resumes delivery from the JSON file"
+step "9. API killed while R400 is pending; restart resumes delivery from the JSON file"
 request POST "$GUEST/simulate" '{"offline":true}'
 request POST "$API/bookings" '{"reservationId":"R400","guest":"dave@example.com"}'
 show
@@ -190,7 +207,15 @@ wait_store "R400 to be DELIVERED after restart" 15 '.bookings.R400.delivery.stat
 say "R400 after restart: $(delivery_summary R400)"
 say "guest inbox count: $(inbox_count)"
 
-step "9. GET /health"
+step "10. Operator views: attemptLog, /metrics, and retry on an already-acknowledged booking"
+request GET "$API/bookings/R300"
+say "R300 delivery (attemptLog keeps the send outcomes): $(jq -c '.delivery | {status, attempts, lastError, attemptLog}' <<<"$BODY")"
+request POST "$API/bookings/R300/retry"
+show
+request GET "$API/metrics"
+show
+
+step "11. GET /health"
 request GET "$API/health"
 show
 

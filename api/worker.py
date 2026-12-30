@@ -93,6 +93,7 @@ async def deliver_once(
         "confirmationCode": claimed["confirmationCode"],
         "reservationId": claimed["reservationId"],
         "attempt": delivery["attempts"],
+        "ackSecret": delivery.get("ackSecret"),
     }
     ok = False
     last_error: str | None = None
@@ -109,8 +110,20 @@ async def deliver_once(
         last_error = f"{type(exc).__name__}: {exc}"
 
     now = now_fn()
+    threshold = getattr(cfg, "attention_after_attempts", 0)
+    limit = getattr(cfg, "attempt_log_limit", 25)
+    crossed_attention = False
+
+    def append_attempt(record: dict, outcome: str, error: str | None) -> None:
+        log_entries = record.setdefault("attemptLog", [])
+        log_entries.append(
+            {"attempt": claimed_attempt, "outcome": outcome, "at": to_iso(now), "error": error}
+        )
+        if limit > 0 and len(log_entries) > limit:
+            del log_entries[:-limit]
 
     def mutate(state: dict) -> str:
+        nonlocal crossed_attention
         booking = state["bookings"].get(claimed["reservationId"])
         if booking is None:
             return "booking_missing"
@@ -128,11 +141,15 @@ async def deliver_once(
             # Guest stored it; only its explicit ACK ends retries. Until then, retry.
             record["lastError"] = None
             record["nextAttemptAt"] = to_iso(now + timedelta(milliseconds=cfg.ack_timeout_ms))
+            append_attempt(record, "awaiting_ack", None)
             return "awaiting_ack"
         record["lastError"] = last_error
         record["nextAttemptAt"] = to_iso(
             now + timedelta(seconds=compute_backoff(record["attempts"], cfg))
         )
+        append_attempt(record, "retry_scheduled", last_error)
+        if threshold > 0 and record["attempts"] == threshold:
+            crossed_attention = True
         return "retry_scheduled"
 
     outcome = await store.mutate(mutate)
@@ -144,6 +161,13 @@ async def deliver_once(
         outcome,
         last_error or "-",
     )
+    if crossed_attention:
+        log.error(
+            "delivery_needs_attention reservationId=%s attempts=%s lastError=%s",
+            claimed["reservationId"],
+            claimed_attempt,
+            last_error or "-",
+        )
     return outcome
 
 
@@ -176,7 +200,9 @@ async def delivery_loop(
 
     async def send(claimed: dict) -> None:
         try:
-            await deliver_once(store, client, cfg, claimed)
+            outcome = await deliver_once(store, client, cfg, claimed)
+            if status is not None and outcome == "retry_scheduled":
+                status["transportFailures"] = int(status.get("transportFailures", 0)) + 1
         finally:
             semaphore.release()
 
@@ -188,6 +214,7 @@ async def delivery_loop(
     while not stop_event.is_set():
         if status is not None:
             status["lastTickAt"] = to_iso(utcnow())
+            status["ticks"] = int(status.get("ticks", 0)) + 1
         try:
             if semaphore.locked():
                 # Every send slot is busy: wait for one to free up instead of claiming more.

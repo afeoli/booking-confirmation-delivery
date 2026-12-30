@@ -41,8 +41,9 @@ UI_DIR = Path(__file__).resolve().parent.parent / "ui"
 
 GUEST_DESCRIPTION = (
     "The guest's device: it receives the confirmation out of band, stores each confirmation once "
-    "(dedupe by messageId, guard by confirmationCode) and sends an explicit ACK back to the booking "
-    "API. Fault switches make offline / lost-ACK / slow-ACK reproducible on demand."
+    "(dedupe by messageId, guard by confirmationCode) and sends an explicit ACK, carrying the "
+    "ackSecret it was given, back to the booking API. Fault switches make offline / lost-ACK / "
+    "lost-message / slow-ACK reproducible on demand."
 )
 
 
@@ -57,6 +58,7 @@ async def send_ack(
         "messageId": message.messageId,
         "reservationId": message.reservationId,
         "ackId": f"ack-{message.messageId}",
+        "ackSecret": message.ackSecret,
     }
     try:
         response = await client.post(url, json=payload, timeout=cfg.ack_timeout_s)
@@ -134,7 +136,9 @@ def create_guest_app(cfg: GuestConfig | None = None) -> FastAPI:
         description=(
             "Store the confirmation once and return 200 immediately; the ACK is sent afterwards from "
             "a background task (never awaited here). While offline=true the guest returns 503 and "
-            "stores nothing. A 200 is not the ACK: only the separate ACK call ends retries."
+            "stores nothing; while dropMessage=true it answers 200 with dropped=true and stores "
+            "nothing (a message lost after a 200). A 200 is not the ACK: only the separate ACK call "
+            "ends retries."
         ),
         responses={503: {"description": "Guest device offline; nothing stored."}},
     )
@@ -148,6 +152,13 @@ def create_guest_app(cfg: GuestConfig | None = None) -> FastAPI:
                 message.messageId,
             )
             raise HTTPException(status_code=503, detail="Guest device offline")
+        if settings["dropMessage"]:
+            log.info(
+                "message_dropped_by_fault_switch confirmationCode=%s messageId=%s",
+                message.confirmationCode,
+                message.messageId,
+            )
+            return MessageReceipt(received=True, duplicate=False, dropped=True)
         result = await store.mutate(lambda state: receive_message(state, message.model_dump()))
         log.info(
             "message_received confirmationCode=%s messageId=%s attempt=%s duplicate=%s inboxCount=%s",
@@ -180,7 +191,7 @@ def create_guest_app(cfg: GuestConfig | None = None) -> FastAPI:
                     log.error("ack_task_failed error=%r", done.exception())
 
             task.add_done_callback(ack_done)
-        return MessageReceipt(received=True, duplicate=result["duplicate"])
+        return MessageReceipt(received=True, duplicate=result["duplicate"], dropped=False)
 
     @app.get(
         "/inbox",
@@ -203,7 +214,7 @@ def create_guest_app(cfg: GuestConfig | None = None) -> FastAPI:
         tags=["Guest device"],
         summary="Set fault switches",
         description=(
-            "Partial update of the fault switches (offline, dropAck, ackDelayMs). Switches persist "
+            "Partial update of the fault switches (offline, dropAck, dropMessage, ackDelayMs). Switches persist "
             "in the guest JSON file and survive a restart."
         ),
     )

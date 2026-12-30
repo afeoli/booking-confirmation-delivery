@@ -7,7 +7,7 @@ process. State shape:
      "inbox": [ {messageId, deliveryId, confirmationCode, reservationId,
                  receivedAt, duplicateDeliveries} ],
      "byMessageId": {"<messageId>": "<confirmationCode>"},
-     "simulate": {"offline": bool, "dropAck": bool, "ackDelayMs": int}}
+     "simulate": {"offline": bool, "dropAck": bool, "dropMessage": bool, "ackDelayMs": int}}
 """
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from pathlib import Path
 from api.service import to_iso, utcnow
 from api.store import JsonFileStore, StoreCorruptError
 
-DEFAULT_SIMULATE = {"offline": False, "dropAck": False, "ackDelayMs": 0}
+DEFAULT_SIMULATE = {"offline": False, "dropAck": False, "dropMessage": False, "ackDelayMs": 0}
 
 
 def initial_state() -> dict:
@@ -81,7 +81,7 @@ def _note_duplicate(inbox: list, message_id: str) -> None:
 
 def apply_simulate(state: dict, patch: dict) -> dict:
     simulate = state["simulate"]
-    for key in ("offline", "dropAck", "ackDelayMs"):
+    for key in ("offline", "dropAck", "dropMessage", "ackDelayMs"):
         if patch.get(key) is not None:
             simulate[key] = patch[key]
     return dict(simulate)

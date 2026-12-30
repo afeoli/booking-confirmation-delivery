@@ -378,6 +378,7 @@ def test_guest_messages_returns_before_the_delayed_ack(tmp_path):
             await cluster.create("R900", "hugo@example.com")
             await wait_until(lambda: cluster.is_delivered("R900"), timeout=5, what="normal delivery")
             code = await cluster.code_for("R900")
+            secret = (await cluster.delivery("R900"))["ackSecret"]
             await cluster.simulate(ackDelayMs=600)
 
             started = time.monotonic()
@@ -389,11 +390,12 @@ def test_guest_messages_returns_before_the_delayed_ack(tmp_path):
                     "confirmationCode": code,
                     "reservationId": "R900",
                     "attempt": 1,
+                    "ackSecret": secret,
                 },
             )
             elapsed = time.monotonic() - started
             assert response.status_code == 200
-            assert response.json() == {"received": True, "duplicate": True}
+            assert response.json() == {"received": True, "duplicate": True, "dropped": False}
             assert elapsed < 0.3, f"/messages waited {elapsed:.2f}s on the 600 ms ACK callback"
             inbox = await cluster.invoice()
             assert inbox["count"] == 1  # secondary guard: same code is not stored twice
@@ -435,6 +437,37 @@ def test_ui_and_docs_are_served_over_http(tmp_path):
             )
             assert guest_spec.status_code == 200
             assert guest_spec.headers.get("access-control-allow-origin") == f"http://127.0.0.1:{cluster.api_port}"
+        finally:
+            await cluster.stop()
+
+    run(scenario())
+
+
+def test_dropped_message_is_retried_until_the_guest_keeps_it(tmp_path):
+    async def scenario():
+        cluster = Cluster(tmp_path)
+        await cluster.start()
+        try:
+            await cluster.simulate(dropMessage=True)
+            await cluster.create("R950", "iris@example.com")
+            # 200s, but the guest kept nothing and sent no ACK -> the worker keeps trying
+            async def dropped_at_least_twice():
+                return (await cluster.delivery("R950"))["attempts"] >= 2
+
+            await wait_until(
+                dropped_at_least_twice, timeout=6, what="retry after a message dropped behind a 200"
+            )
+            delivery = await cluster.delivery("R950")
+            assert delivery["status"] == "PENDING"
+            assert all(entry["outcome"] in ("awaiting_ack", "retry_scheduled") for entry in delivery["attemptLog"])
+            assert (await cluster.invoice())["count"] == 0  # answered 200, stored nothing
+
+            await cluster.simulate(dropMessage=False)
+            await wait_until(
+                lambda: cluster.is_delivered("R950"), timeout=6, what="delivery after dropMessage cleared"
+            )
+            assert (await cluster.invoice())["count"] == 1
+            assert (await cluster.delivery("R950"))["attemptLog"], "attemptLog keeps the send history"
         finally:
             await cluster.stop()
 

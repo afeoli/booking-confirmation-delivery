@@ -7,7 +7,12 @@ const POLL_MS = 1000;
 const $ = (id) => document.getElementById(id);
 
 const form = $("booking-form");
-const faultControls = { offline: $("f-offline"), dropAck: $("f-dropAck"), ackDelay: $("f-ackDelay") };
+const faultControls = {
+  offline: $("f-offline"),
+  dropAck: $("f-dropAck"),
+  dropMessage: $("f-dropMessage"),
+  ackDelay: $("f-ackDelay"),
+};
 
 /* ---------- rendering ---------- */
 
@@ -59,6 +64,7 @@ function renderDeliveries(payload) {
           { class: "row-head" },
           h("span", { class: "mono strong" }, booking.reservationId),
           badge(booking.deliveryStatus),
+          booking.needsAttention ? h("span", { class: "badge stalled", title: "attempts reached ATTENTION_AFTER_ATTEMPTS" }, "needs attention") : null,
           h("span", { class: "muted small" }, "code"),
           h("span", { class: "code-chip", title: "confirmation code (operator view)" }, booking.confirmationCode)
         ),
@@ -112,6 +118,7 @@ function syncFaultInputs(settings) {
   if (!settings) return;
   faultControls.offline.checked = Boolean(settings.offline);
   faultControls.dropAck.checked = Boolean(settings.dropAck);
+  faultControls.dropMessage.checked = Boolean(settings.dropMessage);
   faultControls.ackDelay.value = String(settings.ackDelayMs ?? 0);
 }
 
@@ -176,6 +183,7 @@ function faultPayload() {
   return {
     offline: faultControls.offline.checked,
     dropAck: faultControls.dropAck.checked,
+    dropMessage: faultControls.dropMessage.checked,
     ackDelayMs: Math.max(0, Math.round(Number(faultControls.ackDelay.value) || 0)),
   };
 }
@@ -198,11 +206,12 @@ async function applyFaults() {
 
 faultControls.offline.addEventListener("change", applyFaults);
 faultControls.dropAck.addEventListener("change", applyFaults);
+faultControls.dropMessage.addEventListener("change", applyFaults);
 faultControls.ackDelay.addEventListener("change", applyFaults);
 
 $("fault-reset").addEventListener("click", async () => {
   await request(`${GUEST_BASE}/reset`, { method: "POST" });
-  syncFaultInputs({ offline: false, dropAck: false, ackDelayMs: 0 });
+  syncFaultInputs({ offline: false, dropAck: false, dropMessage: false, ackDelayMs: 0 });
   $("fault-status").textContent = "reset: inbox cleared, switches back to defaults";
   await refresh();
 });

@@ -16,6 +16,7 @@ class Message(BaseModel):
                     "confirmationCode": "K7M2Q",
                     "reservationId": "R123",
                     "attempt": 1,
+                    "ackSecret": "3f9c0a5e7b1d4c28a6e0f2b8d4c79a1e5f3b0c6d8e2a4f7b9c1d3e5f7a9b0c2d",
                 }
             ]
         }
@@ -26,22 +27,33 @@ class Message(BaseModel):
     confirmationCode: str = Field(min_length=1, max_length=16, description="The 5-character code")
     reservationId: str = Field(min_length=1, max_length=100, description="Booking this confirmation belongs to")
     attempt: int = Field(default=0, description="Attempt number this copy belongs to (informational)")
+    ackSecret: str | None = Field(
+        default=None, max_length=200, description="Opaque secret to echo back in the ACK body"
+    )
 
 
 class MessageReceipt(BaseModel):
     received: bool = Field(description="Always true on 200; the request was handled")
     duplicate: bool = Field(description="True when this messageId (or code) was already stored; nothing was appended")
+    dropped: bool = Field(
+        default=False, description="True when the dropMessage switch swallowed it: 200, nothing stored, no ACK"
+    )
 
 
 class SimulateRequest(BaseModel):
     """Fault switches. Omitted fields are left unchanged."""
 
     model_config = ConfigDict(
-        json_schema_extra={"examples": [{"offline": False, "dropAck": True, "ackDelayMs": 0}]}
+        json_schema_extra={
+            "examples": [{"offline": False, "dropAck": True, "dropMessage": False, "ackDelayMs": 0}]
+        }
     )
 
     offline: bool | None = Field(default=None, description="Return 503 for every delivery and store nothing")
     dropAck: bool | None = Field(default=None, description="Store messages but never send the ACK")
+    dropMessage: bool | None = Field(
+        default=None, description="Answer 200 but store nothing and send no ACK (a message lost after a 200)"
+    )
     ackDelayMs: int | None = Field(
         default=None, ge=0, le=60_000, description="Delay before the ACK is sent (after the 200)"
     )
@@ -50,6 +62,7 @@ class SimulateRequest(BaseModel):
 class SimulateState(BaseModel):
     offline: bool
     dropAck: bool
+    dropMessage: bool
     ackDelayMs: int
 
 

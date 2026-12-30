@@ -7,13 +7,15 @@ under the store lock, and must never await network I/O.
 from __future__ import annotations
 
 import copy
+import hmac
+import math
 import secrets
 from datetime import datetime, timezone
 from typing import Callable
 from uuid import uuid4
 
 from .codes import generate_unique_code
-from .errors import Conflict, NotFound
+from .errors import Conflict, NotFound, Unauthorized
 from .store import StoreCorruptError
 
 
@@ -58,8 +60,10 @@ def new_booking(reservation_id: str, guest: str, code: str, now: datetime) -> di
         "delivery": {
             "deliveryId": str(uuid4()),
             "messageId": str(uuid4()),  # stable across every retry
+            "ackSecret": secrets.token_hex(32),  # sent to the guest; echoed back with the ACK
             "status": "PENDING",
             "attempts": 0,
+            "attemptLog": [],
             "nextAttemptAt": created,
             "leaseUntil": None,
             "leaseOwner": None,
@@ -104,13 +108,20 @@ def acknowledge(
     reservation_id: str,
     ack_id: str | None,
     now: datetime,
+    ack_secret: str | None = None,
 ) -> dict:
-    """Apply a guest ACK. Only a matching messageId can move a delivery to DELIVERED."""
+    """Apply a guest ACK. The ackSecret proves the guest received the message; the
+    matching messageId/reservationId tie the ACK to this delivery."""
     rid = state["codes"].get(code)
     if rid is None:
         raise NotFound("Confirmation code not found")
     booking = state["bookings"][rid]
     delivery = booking["delivery"]
+    expected_secret = delivery.get("ackSecret")
+    if expected_secret is not None:
+        provided = ack_secret or ""
+        if not hmac.compare_digest(provided.encode("utf-8"), expected_secret.encode("utf-8")):
+            raise Unauthorized("Missing or invalid acknowledgement secret")
     if reservation_id != rid or message_id != delivery["messageId"]:
         raise Conflict("ACK does not match this confirmation")
     if delivery["status"] == "DELIVERED":
@@ -124,7 +135,15 @@ def acknowledge(
     return {"alreadyDelivered": False}
 
 
-def booking_summary(booking: dict) -> dict:
+def needs_attention(booking: dict, attention_after_attempts: int) -> bool:
+    """Computed: undelivered and attempts have reached the attention threshold."""
+    delivery = booking["delivery"]
+    if attention_after_attempts <= 0 or delivery["status"] == "DELIVERED":
+        return False
+    return delivery["attempts"] >= attention_after_attempts
+
+
+def booking_summary(booking: dict, attention_after_attempts: int = 8) -> dict:
     """Compact operator summary of one booking (no lease/message internals)."""
     delivery = booking["delivery"]
     return {
@@ -135,6 +154,32 @@ def booking_summary(booking: dict) -> dict:
         "deliveryStatus": delivery["status"],
         "attempts": delivery["attempts"],
         "lastError": delivery["lastError"],
+        "needsAttention": needs_attention(booking, attention_after_attempts),
+    }
+
+
+def retry_now(state: dict, reservation_id: str, now: datetime) -> dict:
+    """Make a pending delivery due now (operator action).
+
+    A live lease is kept: a send is already in flight, and that attempt will
+    schedule the next one. Expired or absent leases are cleared so the claim
+    loop picks the record up on its next pass.
+    """
+    booking = state["bookings"].get(reservation_id)
+    if booking is None:
+        raise NotFound("Booking not found")
+    delivery = booking["delivery"]
+    if delivery["status"] == "DELIVERED":
+        raise Conflict("Delivery is already acknowledged")
+    delivery["nextAttemptAt"] = to_iso(now)
+    lease_until = delivery["leaseUntil"]
+    if lease_until is None or parse_iso(lease_until) <= now:
+        delivery["leaseUntil"] = None
+        delivery["leaseOwner"] = None
+    return {
+        "reservationId": reservation_id,
+        "scheduled": True,
+        "nextAttemptAt": delivery["nextAttemptAt"],
     }
 
 
@@ -149,7 +194,7 @@ def booking_operator_view(booking: dict) -> dict:
     }
 
 
-def summarize(state: dict) -> dict:
+def summarize(state: dict, attention_after_attempts: int = 8) -> dict:
     bookings = list(state["bookings"].values())
     pending = [b for b in bookings if b["delivery"]["status"] == "PENDING"]
     in_flight = [b for b in bookings if b["delivery"]["status"] == "IN_FLIGHT"]
@@ -160,5 +205,53 @@ def summarize(state: dict) -> dict:
         "pending": len(pending),
         "inFlight": len(in_flight),
         "delivered": len(delivered),
+        "needsAttention": sum(1 for b in undelivered if needs_attention(b, attention_after_attempts)),
         "oldestUndeliveredCreatedAt": min((b["createdAt"] for b in undelivered), default=None),
+    }
+
+
+def percentile(values: list[float], pct: float) -> float | None:
+    """Nearest-rank percentile; None on an empty list."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    rank = max(1, math.ceil(pct / 100.0 * len(ordered)))
+    return ordered[rank - 1]
+
+
+def attempt_bucket(attempts: int) -> str:
+    if attempts <= 1:
+        return "1"
+    if attempts <= 5:
+        return "2-5"
+    if attempts <= 20:
+        return "6-20"
+    return "21+"
+
+
+def collect_metrics(state: dict, worker_status: dict, attention_after_attempts: int = 8) -> dict:
+    """Operator snapshot: store-derived counters and percentiles plus worker counters."""
+    bookings = list(state["bookings"].values())
+    buckets = {"1": 0, "2-5": 0, "6-20": 0, "21+": 0}
+    for booking in bookings:
+        buckets[attempt_bucket(booking["delivery"]["attempts"])] += 1
+    ack_ms = [
+        (parse_iso(b["delivery"]["ackedAt"]) - parse_iso(b["createdAt"])).total_seconds() * 1000.0
+        for b in bookings
+        if b["delivery"]["ackedAt"] is not None
+    ]
+    summary = summarize(state, attention_after_attempts)
+    return {
+        "pending": summary["pending"],
+        "inFlight": summary["inFlight"],
+        "delivered": summary["delivered"],
+        "needsAttention": summary["needsAttention"],
+        "attempts": buckets,
+        "timeToAckMs": {
+            "p50": None if not ack_ms else round(percentile(ack_ms, 50), 1),
+            "p95": None if not ack_ms else round(percentile(ack_ms, 95), 1),
+        },
+        "workerTicks": int(worker_status.get("ticks", 0)),
+        "workerLastTickAt": worker_status.get("lastTickAt"),
+        "transportFailures": int(worker_status.get("transportFailures", 0)),
     }

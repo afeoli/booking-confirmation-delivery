@@ -37,8 +37,15 @@ async def create(client, reservation_id="R1", guest="ana@example.com"):
     return response
 
 
-def ack_payload(reservation_id, message_id, ack_id="ack-1"):
-    return {"messageId": message_id, "reservationId": reservation_id, "ackId": ack_id}
+def ack_payload(reservation_id, message_id, ack_id="ack-1", ack_secret=None):
+    payload = {"messageId": message_id, "reservationId": reservation_id, "ackId": ack_id}
+    if ack_secret is not None:
+        payload["ackSecret"] = ack_secret
+    return payload
+
+
+def ack_secret_for(tmp_path, reservation_id):
+    return store_json(tmp_path)["bookings"][reservation_id]["delivery"]["ackSecret"]
 
 
 def test_create_booking_returns_202_without_code(tmp_path):
@@ -91,14 +98,16 @@ def test_get_by_code_returns_booking_details(tmp_path):
     asyncio.run(scenario())
 
 
-def test_unknown_malformed_and_lowercase_codes_are_404(tmp_path):
+def test_unknown_and_malformed_codes_are_404_and_case_is_ignored(tmp_path):
     async def scenario():
         async with asgi_client(create_app(make_cfg(tmp_path))) as client:
             await create(client)
             code = store_json(tmp_path)["bookings"]["R1"]["confirmationCode"]
             assert (await client.get("/ZZZZZ")).status_code == 404
             assert (await client.get("/tools")).status_code == 404  # wrong shape, not /health
-            assert (await client.get(code.lower())).status_code == 404  # case-sensitive
+            assert (await client.get("/ab")).status_code == 404  # too short
+            lower = await client.get(f"/{code.lower()}")
+            assert lower.status_code == 200 and lower.json()["confirmationCode"] == code
             body = (await client.get("/ZZZZZ")).json()
             assert body == {"detail": "Confirmation code not found"}
 
@@ -190,8 +199,11 @@ def test_ack_marks_delivered_and_is_idempotent(tmp_path):
             stored = store_json(tmp_path)["bookings"]["R123"]
             code = stored["confirmationCode"]
             message_id = stored["delivery"]["messageId"]
+            secret = stored["delivery"]["ackSecret"]
 
-            response = await client.post(f"/confirmations/{code}/ack", json=ack_payload("R123", message_id))
+            response = await client.post(
+                f"/confirmations/{code}/ack", json=ack_payload("R123", message_id, ack_secret=secret)
+            )
             assert response.status_code == 200
             assert response.json() == {
                 "confirmationCode": code,
@@ -207,7 +219,8 @@ def test_ack_marks_delivered_and_is_idempotent(tmp_path):
 
             # Duplicate ACK: 200, idempotent, ackedAt and ackId not overwritten.
             again = await client.post(
-                f"/confirmations/{code}/ack", json=ack_payload("R123", message_id, ack_id="ack-2")
+                f"/confirmations/{code}/ack",
+                json=ack_payload("R123", message_id, ack_id="ack-2", ack_secret=secret),
             )
             assert again.status_code == 200
             assert again.json()["alreadyDelivered"] is True
@@ -225,12 +238,28 @@ def test_ack_rejections(tmp_path):
             stored = store_json(tmp_path)["bookings"]["R123"]
             code = stored["confirmationCode"]
             message_id = stored["delivery"]["messageId"]
+            secret = stored["delivery"]["ackSecret"]
 
-            assert (await client.post("/confirmations/ZZZZZ/ack", json=ack_payload("R123", message_id))).status_code == 404
-            assert (await client.post("/confirmations/tools/ack", json=ack_payload("R123", message_id))).status_code == 404
-            wrong_message = await client.post(f"/confirmations/{code}/ack", json=ack_payload("R123", "other-id"))
+            assert (await client.post("/confirmations/ZZZZZ/ack", json=ack_payload("R123", message_id, ack_secret=secret))).status_code == 404
+            assert (await client.post("/confirmations/tools/ack", json=ack_payload("R123", message_id, ack_secret=secret))).status_code == 404
+            wrong_secret = await client.post(
+                f"/confirmations/{code}/ack", json=ack_payload("R123", message_id, ack_secret="0" * 64)
+            )
+            assert wrong_secret.status_code == 401
+            assert wrong_secret.json() == {"detail": "Missing or invalid acknowledgement secret"}
+            missing_secret = await client.post(f"/confirmations/{code}/ack", json=ack_payload("R123", message_id))
+            assert missing_secret.status_code == 401
+            wrong_message = await client.post(
+                f"/confirmations/{code}/ack", json=ack_payload("R123", "other-id", ack_secret=secret)
+            )
             assert wrong_message.status_code == 409
-            wrong_reservation = await client.post(f"/confirmations/{code}/ack", json=ack_payload("R999", message_id))
+            wrong_message_lower = await client.post(
+                f"/confirmations/{code.lower()}/ack", json=ack_payload("R123", "other-id", ack_secret=secret)
+            )
+            assert wrong_message_lower.status_code == 409  # lowercase path normalised, still mismatched messageId
+            wrong_reservation = await client.post(
+                f"/confirmations/{code}/ack", json=ack_payload("R999", message_id, ack_secret=secret)
+            )
             assert wrong_reservation.status_code == 409
             invalid_body = await client.post(f"/confirmations/{code}/ack", json={"messageId": message_id})
             assert invalid_body.status_code == 422
@@ -250,10 +279,11 @@ def test_health_counts_reflect_delivery_state(tmp_path):
             stored = store_json(tmp_path)["bookings"]["R1"]
             await client.post(
                 f"/confirmations/{stored['confirmationCode']}/ack",
-                json=ack_payload("R1", stored["delivery"]["messageId"]),
+                json=ack_payload("R1", stored["delivery"]["messageId"], ack_secret=stored["delivery"]["ackSecret"]),
             )
             health = (await client.get("/health")).json()
             assert health["pending"] == 1 and health["delivered"] == 1 and health["inFlight"] == 0
+            assert health["needsAttention"] == 0
 
     asyncio.run(scenario())
 
@@ -319,9 +349,10 @@ def test_list_bookings_and_operator_detail(tmp_path):
             item = body["bookings"][0]
             assert set(item) == {
                 "reservationId", "guest", "confirmationCode", "createdAt",
-                "deliveryStatus", "attempts", "lastError",
+                "deliveryStatus", "attempts", "lastError", "needsAttention",
             }
             assert item["deliveryStatus"] == "PENDING" and item["attempts"] == 0 and item["lastError"] is None
+            assert item["needsAttention"] is False
 
             detail = await client.get("/bookings/R1")
             assert detail.status_code == 200
@@ -329,10 +360,12 @@ def test_list_bookings_and_operator_detail(tmp_path):
             stored = store_json(tmp_path)["bookings"]["R1"]
             assert payload["reservationId"] == "R1"
             assert payload["confirmationCode"] == stored["confirmationCode"]
-            assert payload["delivery"] == stored["delivery"]
+            visible = {k: v for k, v in stored["delivery"].items() if k != "ackSecret"}
+            assert payload["delivery"] == visible
+            assert "ackSecret" not in payload["delivery"]  # the guest's secret stays out of the operator view
             assert set(payload["delivery"]) == {
-                "deliveryId", "messageId", "status", "attempts", "nextAttemptAt", "leaseUntil",
-                "leaseOwner", "ackedAt", "ackId", "lastError",
+                "deliveryId", "messageId", "status", "attempts", "attemptLog", "nextAttemptAt",
+                "leaseUntil", "leaseOwner", "ackedAt", "ackId", "lastError",
             }
             missing = await client.get("/bookings/NOPE")
             assert missing.status_code == 404
@@ -400,7 +433,15 @@ def test_openapi_document_is_complete_and_tagged(tmp_path):
             spec = (await client.get("/openapi.json")).json()
             assert spec["openapi"].startswith("3.")
             paths = spec["paths"]
-            assert set(paths) == {"/bookings", "/bookings/{reservationId}", "/confirmations/{code}/ack", "/health", "/{code}"}
+            assert set(paths) == {
+                "/bookings",
+                "/bookings/{reservationId}",
+                "/bookings/{reservationId}/retry",
+                "/confirmations/{code}/ack",
+                "/health",
+                "/metrics",
+                "/{code}",
+            }
             assert set(paths["/bookings"]) == {"post", "get"}
             assert [tag["name"] for tag in spec["tags"]] == ["Bookings", "Delivery", "Ops"]
             for path, item in paths.items():
@@ -412,10 +453,156 @@ def test_openapi_document_is_complete_and_tagged(tmp_path):
             assert "202" in post["responses"] and "200" in post["responses"] and "409" in post["responses"]
             assert post["requestBody"]["content"]["application/json"]["schema"]["$ref"].endswith("/BookingRequest")
             schemas = spec["components"]["schemas"]
-            for name in ("BookingRequest", "BookingAccepted", "BookingDetails", "AckRequest", "AckResponse", "BookingListResponse", "OperatorBookingDetail", "DeliveryRecord", "HealthResponse"):
+            for name in (
+                "BookingRequest", "BookingAccepted", "BookingDetails", "AckRequest", "AckResponse",
+                "BookingListResponse", "OperatorBookingDetail", "DeliveryRecord", "AttemptLogEntry",
+                "RetryResponse", "MetricsResponse", "HealthResponse",
+            ):
                 assert name in schemas, name
+            assert "ackSecret" in schemas["AckRequest"]["properties"]
+            assert "attemptLog" in schemas["DeliveryRecord"]["properties"]
             assert schemas["BookingRequest"]["examples"] == [{"reservationId": "R123", "guest": "ana@example.com"}]
             code_param = paths["/{code}"]["get"]["parameters"][0]
             assert code_param["name"] == "code" and code_param["in"] == "path" and code_param["required"] is True
+
+    asyncio.run(scenario())
+
+
+def test_rate_limit_returns_429_with_retry_after(tmp_path):
+    async def scenario():
+        async with asgi_client(create_app(make_cfg(tmp_path, rate_limit_per_minute=2))) as client:
+            assert (await create(client, "R1")).status_code == 202
+            assert (await create(client, "R2")).status_code == 202
+            limited = await create(client, "R3")
+            assert limited.status_code == 429
+            assert limited.json() == {"detail": "Too many requests, slow down"}
+            assert int(limited.headers["retry-after"]) >= 1
+            # code lookups have their own bucket, so they still work
+            code = store_json(tmp_path)["bookings"]["R1"]["confirmationCode"]
+            assert (await client.get(f"/{code}")).status_code == 200
+
+    asyncio.run(scenario())
+
+
+def test_ops_key_guards_operator_routes(tmp_path):
+    async def scenario():
+        async with asgi_client(create_app(make_cfg(tmp_path, ops_key="s3cret-ops"))) as client:
+            await create(client, "R1")
+            for path in ("/bookings", "/bookings/R1", "/metrics"):
+                assert (await client.get(path)).status_code == 401
+                assert (await client.get(path, headers={"x-ops-key": "wrong"})).status_code == 401
+                assert (await client.get(path, headers={"x-ops-key": "s3cret-ops"})).status_code == 200
+            assert (await client.post("/bookings/R1/retry")).status_code == 401
+            allowed = {"x-ops-key": "s3cret-ops"}
+            assert (await client.post("/bookings/R1/retry", headers=allowed)).status_code == 200
+            # guest-facing routes and /health stay open
+            code = store_json(tmp_path)["bookings"]["R1"]["confirmationCode"]
+            assert (await client.get("/health")).status_code == 200
+            assert (await client.get(f"/{code}")).status_code == 200
+
+    asyncio.run(scenario())
+
+
+def test_request_id_is_generated_or_echoed(tmp_path):
+    async def scenario():
+        async with asgi_client(create_app(make_cfg(tmp_path))) as client:
+            first = await client.get("/health")
+            second = await client.get("/health")
+            assert first.headers.get("x-request-id")
+            assert second.headers["x-request-id"] != first.headers["x-request-id"]
+            echoed = await client.get("/health", headers={"x-request-id": "trace-abc-123"})
+            assert echoed.headers["x-request-id"] == "trace-abc-123"
+
+    asyncio.run(scenario())
+
+
+def test_retry_endpoint_schedules_pending_delivery(tmp_path):
+    async def scenario():
+        app = create_app(make_cfg(tmp_path))
+        async with asgi_client(app) as client:
+            await create(client, "R1")
+            far = "2999-01-01T00:00:00.000000Z"
+
+            def move_to_future(state):
+                delivery = state["bookings"]["R1"]["delivery"]
+                delivery["nextAttemptAt"] = far
+                delivery["leaseUntil"] = far
+                delivery["leaseOwner"] = "worker-live"
+
+            await app.state.store.mutate(move_to_future)
+            response = await client.post("/bookings/R1/retry")
+            assert response.status_code == 200
+            body = response.json()
+            assert body["scheduled"] is True and body["reservationId"] == "R1"
+            assert body["nextAttemptAt"] != far
+            delivery = store_json(tmp_path)["bookings"]["R1"]["delivery"]
+            assert delivery["nextAttemptAt"] != far
+            # a live lease is kept: a send is already in flight
+            assert delivery["leaseUntil"] == far and delivery["leaseOwner"] == "worker-live"
+
+            def expire_lease(state):
+                record = state["bookings"]["R1"]["delivery"]
+                record["nextAttemptAt"] = far
+                record["leaseUntil"] = "2000-01-01T00:00:00.000000Z"
+                record["leaseOwner"] = "worker-dead"
+
+            await app.state.store.mutate(expire_lease)
+            await client.post("/bookings/R1/retry")
+            delivery = store_json(tmp_path)["bookings"]["R1"]["delivery"]
+            assert delivery["leaseUntil"] is None and delivery["leaseOwner"] is None
+
+            stored = store_json(tmp_path)["bookings"]["R1"]
+            await client.post(
+                f"/confirmations/{stored['confirmationCode']}/ack",
+                json=ack_payload("R1", stored["delivery"]["messageId"], ack_secret=stored["delivery"]["ackSecret"]),
+            )
+            assert (await client.post("/bookings/R1/retry")).status_code == 409
+            assert (await client.post("/bookings/NOPE/retry")).status_code == 404
+
+    asyncio.run(scenario())
+
+
+def test_metrics_snapshot_counts_and_percentiles(tmp_path):
+    async def scenario():
+        async with asgi_client(create_app(make_cfg(tmp_path))) as client:
+            await create(client, "R1")
+            await create(client, "R2")
+            stored = store_json(tmp_path)["bookings"]["R1"]
+            await client.post(
+                f"/confirmations/{stored['confirmationCode']}/ack",
+                json=ack_payload("R1", stored["delivery"]["messageId"], ack_secret=stored["delivery"]["ackSecret"]),
+            )
+            metrics = (await client.get("/metrics")).json()
+            assert metrics["pending"] == 1 and metrics["delivered"] == 1 and metrics["inFlight"] == 0
+            assert metrics["needsAttention"] == 0
+            assert metrics["attempts"] == {"1": 2, "2-5": 0, "6-20": 0, "21+": 0}
+            assert metrics["timeToAckMs"]["p50"] is not None
+            assert metrics["timeToAckMs"]["p50"] <= metrics["timeToAckMs"]["p95"]
+            assert metrics["workerTicks"] == 0 and metrics["transportFailures"] == 0
+
+    asyncio.run(scenario())
+
+
+def test_needs_attention_is_computed_from_attempts(tmp_path):
+    async def scenario():
+        app = create_app(make_cfg(tmp_path, attention_after_attempts=2))
+        async with asgi_client(app) as client:
+            await create(client, "R1")
+            await create(client, "R2")
+
+            def bump(state):
+                state["bookings"]["R1"]["delivery"]["attempts"] = 2  # undelivered, at threshold
+                state["bookings"]["R2"]["delivery"]["attempts"] = 9
+                state["bookings"]["R2"]["delivery"]["status"] = "DELIVERED"
+
+            await app.state.store.mutate(bump)
+            listing = {
+                item["reservationId"]: item
+                for item in (await client.get("/bookings")).json()["bookings"]
+            }
+            assert listing["R1"]["needsAttention"] is True
+            assert listing["R2"]["needsAttention"] is False  # delivered is never flagged
+            assert (await client.get("/health")).json()["needsAttention"] == 1
+            assert (await client.get("/metrics")).json()["needsAttention"] == 1
 
     asyncio.run(scenario())

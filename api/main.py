@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import uvicorn
@@ -19,9 +21,8 @@ from fastapi.staticfiles import StaticFiles
 
 from .codes import CodeAllocationError, is_valid_code
 from .config import Config, load_config
-from .errors import Conflict, NotFound
+from .errors import Conflict, NotFound, Unauthorized
 from .logsetup import setup_logging
-from .offline_docs import offline_swagger_ui_available, register_offline_swagger_ui
 from .models import (
     AckRequest,
     AckResponse,
@@ -31,17 +32,23 @@ from .models import (
     BookingRequest,
     BookingSummary,
     HealthResponse,
+    MetricsResponse,
     OperatorBookingDetail,
+    RetryResponse,
 )
+from .offline_docs import offline_swagger_ui_available, register_offline_swagger_ui
+from .ops import require_ops_key
+from .ratelimit import RateLimiter
 from .service import (
     acknowledge,
     booking_operator_view,
     booking_summary,
+    collect_metrics,
     create_booking,
     ensure_state_shape,
     parse_iso,
+    retry_now,
     summarize,
-    to_iso,
     utcnow,
 )
 from .store import JsonFileStore
@@ -58,11 +65,11 @@ OPENAPI_TAGS = [
     },
     {
         "name": "Delivery",
-        "description": "The guest's acknowledgement: the only event that ends retries and marks a delivery DELIVERED.",
+        "description": "The guest's acknowledgement: an ackSecret delivered with the message proves the guest received it, and only a matching ACK ends retries.",
     },
     {
         "name": "Ops",
-        "description": "Liveness and counters for demos and tests.",
+        "description": "Operator views and actions (list/detail, retry, metrics). Guarded by the x-ops-key header when OPS_API_KEY is set.",
     },
 ]
 
@@ -86,7 +93,13 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         setup_logging(cfg.log_level)
         store = await JsonFileStore.load(cfg.data_file, initial_state(), 1, ensure_state_shape)
         stop_event = asyncio.Event()
-        status = {"workerId": None, "lastTickAt": None, "running": False}
+        status = {
+            "workerId": None,
+            "lastTickAt": None,
+            "running": False,
+            "ticks": 0,
+            "transportFailures": 0,
+        }
         client = httpx.AsyncClient()
         worker_task: asyncio.Task | None = None
         if cfg.worker_enabled:
@@ -111,7 +124,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             stop_event.set()
             if worker_task is not None:
                 try:
-                    await asyncio.wait_for(worker_task, timeout=5)
+                    await asyncio.wait_for(worker_task, timeout=cfg.shutdown_drain_s)
                 except asyncio.TimeoutError:
                     worker_task.cancel()
             status["running"] = False
@@ -135,6 +148,25 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         # Registered before GET /{code}: the catch-all would otherwise answer /docs with 404.
         register_offline_swagger_ui(app)
 
+    app.state.rate_limiter = RateLimiter(cfg.rate_limit_per_minute)
+
+    @app.middleware("http")
+    async def request_context(request: Request, call_next):
+        request_id = request.headers.get("x-request-id") or uuid4().hex[:16]
+        started = time.perf_counter()
+        response = await call_next(request)
+        response.headers["x-request-id"] = request_id
+        if not request.url.path.startswith("/ui/"):
+            log.info(
+                "http_request requestId=%s method=%s path=%s status=%s durationMs=%s",
+                request_id,
+                request.method,
+                request.url.path,
+                response.status_code,
+                round((time.perf_counter() - started) * 1000, 1),
+            )
+        return response
+
     @app.post(
         "/bookings",
         response_model=BookingAccepted,
@@ -156,12 +188,14 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                 "description": "Idempotent replay: same reservationId and guest, no new code or delivery.",
             },
             409: {"description": "reservationId already exists with a different guest."},
+            429: {"description": "Rate limit exceeded (RATE_LIMIT_PER_MINUTE per client IP)."},
             503: {"description": "Could not allocate a unique confirmation code."},
         },
     )
     async def create_booking_route(
         body: BookingRequest, request: Request, response: Response
     ) -> BookingAccepted:
+        request.app.state.rate_limiter.check(request, "create-booking")
         store = request.app.state.store
         now = utcnow()
 
@@ -200,15 +234,18 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         tags=["Bookings"],
         summary="List bookings (operator view)",
         description=(
-            "Every persisted booking with its current delivery status, attempt count and last "
-            "transport error. This is what the simulator UI polls; it is an operator view, not "
-            "part of the guest-facing contract."
+            "Every persisted booking with its current delivery status, attempt count, last "
+            "transport error and a computed needsAttention flag. This is what the simulator UI "
+            "polls; it is an operator view, not part of the guest-facing contract."
         ),
+        responses={401: {"description": "Missing or invalid operator key (only when OPS_API_KEY is set)."}},
     )
     async def list_bookings(request: Request) -> BookingListResponse:
+        require_ops_key(request)
+        attention_after = request.app.state.config.attention_after_attempts
         state = await request.app.state.store.read()
         summaries = sorted(
-            (booking_summary(booking) for booking in state["bookings"].values()),
+            (booking_summary(booking, attention_after) for booking in state["bookings"].values()),
             key=lambda item: item["createdAt"],
         )
         return BookingListResponse(
@@ -221,10 +258,14 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         tags=["Bookings"],
         summary="Booking + delivery record (operator view)",
         description=(
-            "One booking with its complete durable delivery record: messageId, lease, attempts, "
-            "nextAttemptAt, ackedAt and lastError. Useful for explaining retries and crash recovery."
+            "One booking with its durable delivery record: messageId, lease, attempts, attemptLog "
+            "(recent send outcomes), nextAttemptAt, ackedAt and lastError. The delivery's ackSecret "
+            "is the guest's secret and is not included."
         ),
-        responses={404: {"description": "reservationId not found."}},
+        responses={
+            401: {"description": "Missing or invalid operator key (only when OPS_API_KEY is set)."},
+            404: {"description": "reservationId not found."},
+        },
     )
     async def get_booking_by_reservation(
         request: Request,
@@ -232,22 +273,83 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             description="Reservation identifier supplied at creation", examples=["R123"]
         ),
     ) -> OperatorBookingDetail:
+        require_ops_key(request)
         state = await request.app.state.store.read()
         booking = state["bookings"].get(reservationId)
         if booking is None:
             raise HTTPException(status_code=404, detail="Booking not found")
         return OperatorBookingDetail(**booking_operator_view(booking))
 
+    @app.post(
+        "/bookings/{reservationId}/retry",
+        response_model=RetryResponse,
+        tags=["Delivery"],
+        summary="Make a pending delivery due now (operator)",
+        description=(
+            "Sets nextAttemptAt to now so the worker claims the delivery on its next pass. A live "
+            "lease is kept: a send is already in flight and its outcome schedules the next attempt. "
+            "Returns 409 when the delivery is already acknowledged."
+        ),
+        responses={
+            401: {"description": "Missing or invalid operator key (only when OPS_API_KEY is set)."},
+            404: {"description": "reservationId not found."},
+            409: {"description": "Delivery is already acknowledged."},
+        },
+    )
+    async def retry_booking(
+        request: Request,
+        reservationId: str = PathParam(
+            description="Reservation identifier supplied at creation", examples=["R123"]
+        ),
+    ) -> RetryResponse:
+        require_ops_key(request)
+        now = utcnow()
+        try:
+            result = await request.app.state.store.mutate(
+                lambda state: retry_now(state, reservationId, now)
+            )
+        except NotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except Conflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        log.info("retry_scheduled reservationId=%s nextAttemptAt=%s", reservationId, result["nextAttemptAt"])
+        return RetryResponse(**result)
+
+    @app.get(
+        "/metrics",
+        response_model=MetricsResponse,
+        tags=["Ops"],
+        summary="Operator metrics snapshot",
+        description=(
+            "Delivery counts, an attempts histogram (1 / 2-5 / 6-20 / 21+), nearest-rank "
+            "time-to-ack percentiles (p50, p95), and per-process worker counters (ticks, "
+            "transport failures)."
+        ),
+        responses={401: {"description": "Missing or invalid operator key (only when OPS_API_KEY is set)."}},
+    )
+    async def metrics(request: Request) -> MetricsResponse:
+        require_ops_key(request)
+        state = await request.app.state.store.read()
+        snapshot = collect_metrics(
+            state,
+            request.app.state.worker_status,
+            request.app.state.config.attention_after_attempts,
+        )
+        return MetricsResponse(**snapshot)
+
     @app.get(
         "/health",
         response_model=HealthResponse,
         tags=["Ops"],
         summary="Health and counters",
-        description="Liveness plus booking/delivery counters, oldest pending age and the worker's last poll tick.",
+        description=(
+            "Liveness plus booking/delivery counters (including needsAttention), oldest pending "
+            "age and the worker's last poll tick. Not behind the operator key."
+        ),
     )
     async def health(request: Request) -> HealthResponse:
         state = await request.app.state.store.read()
-        summary = summarize(state)
+        summary = summarize(state, request.app.state.config.attention_after_attempts)
         oldest = summary["oldestUndeliveredCreatedAt"]
         age_ms = None
         if oldest is not None:
@@ -259,6 +361,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             pending=summary["pending"],
             inFlight=summary["inFlight"],
             delivered=summary["delivered"],
+            needsAttention=summary["needsAttention"],
             oldestPendingAgeMs=age_ms,
             workerRunning=bool(status["running"]),
             workerLastTickAt=status["lastTickAt"],
@@ -270,12 +373,14 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         tags=["Delivery"],
         summary="Guest acknowledges a confirmation",
         description=(
-            "Called by the guest device after it stored the confirmation. Only an ACK whose "
-            "messageId matches the delivery's messageId marks it DELIVERED; a duplicate ACK is an "
-            "idempotent 200 with alreadyDelivered=true. A mismatched messageId or reservationId "
-            "returns 409."
+            "Called by the guest device after it stored the confirmation. The ackSecret delivered "
+            "with the message must be echoed back (proves the guest received it); only an ACK whose "
+            "messageId matches the delivery's messageId marks it DELIVERED. A duplicate ACK is an "
+            "idempotent 200 with alreadyDelivered=true. Wrong secret: 401. Mismatched messageId or "
+            "reservationId: 409."
         ),
         responses={
+            401: {"description": "Missing or invalid acknowledgement secret."},
             404: {"description": "Unknown or malformed confirmation code."},
             409: {"description": "ACK does not match this confirmation (messageId / reservationId)."},
         },
@@ -284,20 +389,32 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         body: AckRequest,
         request: Request,
         code: str = PathParam(
-            description="5-character confirmation code, uppercase [A-Z0-9]{5}", examples=["K7M2Q"]
+            description="5-character confirmation code, any case [A-Za-z0-9]{5}", examples=["K7M2Q"]
         ),
     ) -> AckResponse:
+        code = code.strip().upper()
         if not is_valid_code(code):
             raise HTTPException(status_code=404, detail="Confirmation code not found")
         now = utcnow()
 
         def mutate(state: dict):
-            return acknowledge(state, code, body.messageId, body.reservationId, body.ackId, now)
+            return acknowledge(
+                state,
+                code,
+                body.messageId,
+                body.reservationId,
+                body.ackId,
+                now,
+                ack_secret=body.ackSecret,
+            )
 
         try:
             result = await request.app.state.store.mutate(mutate)
         except NotFound as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+        except Unauthorized as exc:
+            log.info("ack_rejected confirmationCode=%s reason=%s", code, exc)
+            raise HTTPException(status_code=401, detail=str(exc))
         except Conflict as exc:
             log.info(
                 "ack_conflict confirmationCode=%s messageId=%s reason=%s", code, body.messageId, exc
@@ -325,16 +442,22 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         summary="Resolve a confirmation code",
         description=(
             "Resolve the 5-character confirmation code to the booking it belongs to. Codes are "
-            "case-sensitive [A-Z0-9]{5}; unknown or malformed codes return 404."
+            "uppercase [A-Z0-9]{5} and lookup ignores case, so a retyped code still resolves; "
+            "unknown or malformed codes return 404. Rate limited per client IP."
         ),
-        responses={404: {"description": "Confirmation code not found."}},
+        responses={
+            404: {"description": "Confirmation code not found."},
+            429: {"description": "Rate limit exceeded (RATE_LIMIT_PER_MINUTE per client IP)."},
+        },
     )
     async def get_booking(
         request: Request,
         code: str = PathParam(
-            description="5-character confirmation code, uppercase [A-Z0-9]{5}", examples=["K7M2Q"]
+            description="5-character confirmation code, any case [A-Za-z0-9]{5}", examples=["K7M2Q"]
         ),
     ) -> BookingDetails:
+        request.app.state.rate_limiter.check(request, "code-lookup")
+        code = code.strip().upper()
         if not is_valid_code(code):
             raise HTTPException(status_code=404, detail="Confirmation code not found")
         state = await request.app.state.store.read()
