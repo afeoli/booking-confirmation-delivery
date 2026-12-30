@@ -402,3 +402,40 @@ def test_guest_messages_returns_before_the_delayed_ack(tmp_path):
             await cluster.stop()
 
     run(scenario())
+
+
+def test_ui_and_docs_are_served_over_http(tmp_path):
+    async def scenario():
+        cluster = Cluster(tmp_path)
+        await cluster.start()
+        try:
+            index = await cluster.api.get("/ui/")
+            assert index.status_code == 200 and "Create booking" in index.text
+            root = await cluster.api.get("/", follow_redirects=False)
+            assert root.status_code in (302, 307) and root.headers["location"] == "/ui/"
+            spec = (await cluster.api.get("/openapi.json")).json()
+            assert "/bookings" in spec["paths"]
+
+            # /docs is Swagger UI loaded from the vendored bundle, not a CDN
+            docs = await cluster.api.get("/docs")
+            assert docs.status_code == 200 and "swagger-ui-bundle.js" in docs.text
+            assert "cdn.jsdelivr.net" not in docs.text
+            bundle = await cluster.api.get("/ui/vendor/swagger-ui/swagger-ui-bundle.js")
+            assert bundle.status_code == 200 and len(bundle.content) > 100_000
+
+            # the guest simulator serves its own offline /docs and the vendor assets
+            guest_docs = await cluster.guest.get("/docs")
+            assert guest_docs.status_code == 200 and "swagger-ui-bundle.js" in guest_docs.text
+            assert "cdn.jsdelivr.net" not in guest_docs.text
+            assert (await cluster.guest.get("/ui/vendor/swagger-ui/swagger-ui.css")).status_code == 200
+
+            # the simulator UI still calls the guest across origins
+            guest_spec = await cluster.guest.get(
+                "/openapi.json", headers={"Origin": f"http://127.0.0.1:{cluster.api_port}"}
+            )
+            assert guest_spec.status_code == 200
+            assert guest_spec.headers.get("access-control-allow-origin") == f"http://127.0.0.1:{cluster.api_port}"
+        finally:
+            await cluster.stop()
+
+    run(scenario())

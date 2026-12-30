@@ -304,3 +304,118 @@ def test_corrupt_store_file_fails_startup(tmp_path):
 async def create_and_hit(app):
     async with asgi_client(app) as client:
         await client.get("/health")
+
+
+def test_list_bookings_and_operator_detail(tmp_path):
+    async def scenario():
+        async with asgi_client(create_app(make_cfg(tmp_path))) as client:
+            await create(client, "R1", "ana@example.com")
+            await create(client, "R2", "bob@example.com")
+            listing = await client.get("/bookings")
+            assert listing.status_code == 200
+            body = listing.json()
+            assert body["count"] == 2
+            assert [item["reservationId"] for item in body["bookings"]] == ["R1", "R2"]
+            item = body["bookings"][0]
+            assert set(item) == {
+                "reservationId", "guest", "confirmationCode", "createdAt",
+                "deliveryStatus", "attempts", "lastError",
+            }
+            assert item["deliveryStatus"] == "PENDING" and item["attempts"] == 0 and item["lastError"] is None
+
+            detail = await client.get("/bookings/R1")
+            assert detail.status_code == 200
+            payload = detail.json()
+            stored = store_json(tmp_path)["bookings"]["R1"]
+            assert payload["reservationId"] == "R1"
+            assert payload["confirmationCode"] == stored["confirmationCode"]
+            assert payload["delivery"] == stored["delivery"]
+            assert set(payload["delivery"]) == {
+                "deliveryId", "messageId", "status", "attempts", "nextAttemptAt", "leaseUntil",
+                "leaseOwner", "ackedAt", "ackId", "lastError",
+            }
+            missing = await client.get("/bookings/NOPE")
+            assert missing.status_code == 404
+            assert missing.json() == {"detail": "Booking not found"}
+
+    asyncio.run(scenario())
+
+
+def test_ui_pages_are_served_by_the_api(tmp_path):
+    async def scenario():
+        async with asgi_client(create_app(make_cfg(tmp_path))) as client:
+            root = await client.get("/")
+            assert root.status_code in (302, 307)
+            assert root.headers["location"] == "/ui/"
+            index = await client.get("/ui/")
+            assert index.status_code == 200
+            assert "Create booking" in index.text and "/docs" in index.text
+            for asset in (
+                "dom.js",
+                "app.js",
+                "style.css",
+                "vendor/swagger-ui/swagger-ui-bundle.js",
+                "vendor/swagger-ui/swagger-ui.css",
+            ):
+                response = await client.get(f"/ui/{asset}")
+                assert response.status_code == 200, asset
+
+    asyncio.run(scenario())
+
+
+def test_docs_is_swagger_ui_served_from_local_assets(tmp_path):
+    async def scenario():
+        async with asgi_client(create_app(make_cfg(tmp_path))) as client:
+            docs = await client.get("/docs")
+            assert docs.status_code == 200
+            html = docs.text
+            assert "/ui/vendor/swagger-ui/swagger-ui-bundle.js" in html
+            assert "/ui/vendor/swagger-ui/swagger-ui.css" in html
+            assert "/openapi.json" in html
+            assert "cdn.jsdelivr.net" not in html and "fastapi.tiangolo.com" not in html
+            assert (await client.get("/redoc")).status_code == 404
+            bundle = await client.get("/ui/vendor/swagger-ui/swagger-ui-bundle.js")
+            assert bundle.status_code == 200 and len(bundle.content) > 100_000
+            spec = (await client.get("/openapi.json")).json()
+            assert "/docs" not in spec["paths"]  # docs route excluded from the document
+
+    asyncio.run(scenario())
+
+
+def test_offline_docs_helper_requires_both_assets(tmp_path):
+    from api.offline_docs import offline_swagger_ui_available, swagger_asset_dir
+
+    assert offline_swagger_ui_available(tmp_path) is False
+    directory = swagger_asset_dir(tmp_path)
+    directory.mkdir(parents=True)
+    (directory / "swagger-ui-bundle.js").write_text("x")
+    assert offline_swagger_ui_available(tmp_path) is False  # css still missing
+    (directory / "swagger-ui.css").write_text("x")
+    assert offline_swagger_ui_available(tmp_path) is True
+
+
+def test_openapi_document_is_complete_and_tagged(tmp_path):
+    async def scenario():
+        async with asgi_client(create_app(make_cfg(tmp_path))) as client:
+            spec = (await client.get("/openapi.json")).json()
+            assert spec["openapi"].startswith("3.")
+            paths = spec["paths"]
+            assert set(paths) == {"/bookings", "/bookings/{reservationId}", "/confirmations/{code}/ack", "/health", "/{code}"}
+            assert set(paths["/bookings"]) == {"post", "get"}
+            assert [tag["name"] for tag in spec["tags"]] == ["Bookings", "Delivery", "Ops"]
+            for path, item in paths.items():
+                for method, op in item.items():
+                    assert op.get("summary"), (method, path)
+                    assert isinstance(op.get("description", ""), str)
+                    assert op.get("tags"), (method, path)
+            post = paths["/bookings"]["post"]
+            assert "202" in post["responses"] and "200" in post["responses"] and "409" in post["responses"]
+            assert post["requestBody"]["content"]["application/json"]["schema"]["$ref"].endswith("/BookingRequest")
+            schemas = spec["components"]["schemas"]
+            for name in ("BookingRequest", "BookingAccepted", "BookingDetails", "AckRequest", "AckResponse", "BookingListResponse", "OperatorBookingDetail", "DeliveryRecord", "HealthResponse"):
+                assert name in schemas, name
+            assert schemas["BookingRequest"]["examples"] == [{"reservationId": "R123", "guest": "ana@example.com"}]
+            code_param = paths["/{code}"]["get"]["parameters"][0]
+            assert code_param["name"] == "code" and code_param["in"] == "path" and code_param["required"] is True
+
+    asyncio.run(scenario())

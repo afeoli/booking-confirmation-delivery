@@ -41,7 +41,28 @@ Tests (59, ~4 s, includes real two-server end-to-end tests):
 .venv/bin/python -m pytest
 ```
 
-OpenAPI docs: <http://127.0.0.1:3000/docs> and <http://127.0.0.1:3001/docs>.
+### Simulator UI and API docs
+
+  http://127.0.0.1:3000/ui/      booking flow simulator (static files in ui/, no build step)
+  http://127.0.0.1:3000/docs     Swagger UI for the booking API
+  http://127.0.0.1:3001/docs     Swagger UI for the guest simulator
+  http://127.0.0.1:3000/openapi.json   the OpenAPI 3.1 document itself
+
+The simulator page creates bookings through `POST /bookings`, shows the 202 body (no code), and
+polls the guest inbox (`:3001/inbox`) and delivery list (`GET /bookings`) every second. Fault
+switches (offline, dropAck, ackDelayMs) call `POST /simulate`, and "Reset guest device" calls
+`POST /reset`. Because the page lives on `:3000` and calls the guest on `:3001`, the guest app
+allows localhost origins via CORS (`allow_origin_regex` for `http://127.0.0.1:*` and `http://localhost:*`).
+
+`/docs` is Swagger UI rendered by FastAPI from the live `/openapi.json`, but loaded from a
+**vendored copy of swagger-ui-dist 5.36.0** in `ui/vendor/swagger-ui/` instead of the default
+CDN (FastAPI's stock `/docs` pulls css/js from cdn.jsdelivr.net and a favicon from
+fastapi.tiangolo.com, which is a blank page offline). Both apps mount those assets themselves; the
+guest port exposes only the vendor directory, not the simulator page. If the vendor files are
+removed, the apps fall back to FastAPI's default CDN-backed `/docs` rather than break. `/redoc`
+is disabled so no page depends on the network. The OpenAPI metadata — tags, summaries,
+descriptions, field docs, request examples, response models for the operator endpoints — is what
+makes Swagger useful; it comes from the FastAPI route/model definitions.
 
 ### Manual poke with curl
 
@@ -153,7 +174,13 @@ guest/
   store.py     guest inbox + fault switches; dedupe logic; reuses api.store.JsonFileStore
   models.py    message / simulate models
   config.py    guest env settings
-tests/         test_codes, test_store, test_api, test_worker, test_e2e (real servers)
+ui/
+  index.html   booking flow simulator page
+  app.js       create booking, poll bookings/inbox, fault switches
+  dom.js       DOM/fetch helpers
+  style.css    styles
+  vendor/swagger-ui/   pinned swagger-ui-dist 5.36.0 bundle + css + LICENSE (see VERSION)
+tests/         test_codes, test_store, test_api, test_worker, test_guest, test_e2e (real servers)
 scripts/demo.sh
 data/          runtime files (gitignored)
 ```
@@ -169,9 +196,11 @@ Module rules: routes contain no retry timing or file parsing; `service.py` never
 | `POST /bookings` `{reservationId, guest}` | `202` new; `200` repeat with same guest (`idempotentReplay: true`) | `422` invalid body; `409` same `reservationId`, different guest |
 | `GET /{code}` | `200` `{reservationId, guest, confirmationCode, createdAt, deliveryStatus}` | `404` unknown / malformed code |
 | `POST /confirmations/{code}/ack` `{messageId, reservationId, ackId?}` | `200` `{confirmationCode, deliveryStatus:"DELIVERED", alreadyDelivered}` | `404` unknown code; `409` messageId/reservationId mismatch; `422` invalid body |
+| `GET /bookings` | `200` `{count, bookings[]}` operator view (status, attempts, lastError per booking) | — |
+| `GET /bookings/{reservationId}` | `200` booking + full delivery record (messageId, lease, attempts, ackedAt) | `404` unknown reservationId |
 | `GET /health` | `200` counts, oldest pending age, worker tick | — |
 
-`POST /bookings` responses never contain the code. `reservationId` and `guest` are trimmed; `reservationId` ≤ 100 chars, `guest` ≤ 254. Codes are exactly `[A-Z0-9]{5}`, case-sensitive; `GET` with a wrong-shape or lowercase code returns `404`. Static routes are declared before `GET /{code}` and the handler validates the shape, so `/health` can never be swallowed by the code route.
+`POST /bookings` responses never contain the code. `reservationId` and `guest` are trimmed; `reservationId` ≤ 100 chars, `guest` ≤ 254. Codes are exactly `[A-Z0-9]{5}`, case-sensitive; `GET` with a wrong-shape or lowercase code returns `404`. Static routes are declared before `GET /{code}` and the handler validates the shape, so `/health`, `/bookings` and `/confirmations/...` can never be swallowed by the code route. `GET /bookings` and `GET /bookings/{reservationId}` are operator views for the simulator UI; the guest-facing contract is `POST /bookings` → guest → `GET /{code}`.
 
 ### Guest simulator (port 3001)
 
@@ -238,12 +267,13 @@ No random `nextAttemptAt` sweep is done for ordering beyond picking the earliest
 ```
 tests/test_codes.py    14  format, alphabet, 36^5 space, secrets default, collision retry, exhaustion
 tests/test_store.py    12  create-on-missing, reload, copy isolation, no-op skip, failed write, corrupt/version/validator fail-fast, 100 concurrent mutations
-tests/test_api.py      15  contract: 202/no code, GET, 404/409/422, trimming, idempotent replay, ACK idempotency and rejections, health, 25 concurrent creates, 10 concurrent same-id, corrupt startup
+tests/test_api.py      20  contract: 202/no code, GET, 404/409/422, trimming, idempotent replay, ACK idempotency and rejections, health, 25 concurrent creates, 10 concurrent same-id, corrupt startup, operator list/detail, UI served, OpenAPI completeness, /docs from local swagger assets (no CDN), vendor-asset fallback check
 tests/test_worker.py   16  backoff growth/cap/jitter, claim/lease/expiry/DELIVERED skip, deliver_once awaiting-ack vs backoff vs connect error, ACK-during-send, loop retry with stable messageId, attempt fencing (success + failure), slow guest does not block others, semaphore caps concurrent sends
-tests/test_e2e.py       8  two real uvicorn servers: happy path, offline→online, lost ACK, slow ACK, /messages latency with delayed ACK, API restart, crashed-lease reclaim, duplicate/concurrent POSTs
+tests/test_guest.py     6  inbox dedupe by messageId and code, offline/simulate/reset, switches survive restart, CORS for the local UI origin, guest OpenAPI document, guest /docs from local assets
+tests/test_e2e.py       9  two real uvicorn servers: happy path, offline→online, lost ACK, slow ACK, /messages latency with delayed ACK, API restart, crashed-lease reclaim, duplicate/concurrent POSTs, UI/docs served over HTTP
 ```
 
-Total: 65 passed in ~6 s. Timings are milliseconds via config, so nothing sleeps for real backoff; waits are bounded polls (`wait_until`), not fixed sleeps. E2E tests boot both processes on ephemeral ports and talk real localhost HTTP; the worker is disabled (`WORKER_ENABLED=0`) only for the HTTP-contract tests.
+Total: 77 passed in ~6 s. Timings are milliseconds via config, so nothing sleeps for real backoff; waits are bounded polls (`wait_until`), not fixed sleeps. E2E tests boot both processes on ephemeral ports and talk real localhost HTTP; the worker is disabled (`WORKER_ENABLED=0`) only for the HTTP-contract tests.
 
 ## Configuration
 
@@ -281,6 +311,11 @@ Bind everything to `127.0.0.1`; no auth, no TLS (local challenge). `.env.example
 - attempt-fenced post-send update (a send that outlives its lease cannot clobber the next claim)
 - guest ACK sent from a background task, so `ackDelayMs` never delays `/messages`
 - static routes declared first and a `[A-Z0-9]{5}` check in the handler (Starlette has no `regex` converter)
+- simulator UI at `/ui/`: booking form, fault switches (offline / dropAck / ackDelayMs), live guest inbox and delivery list, no build step
+- Swagger UI at `/docs` on both apps served from a vendored swagger-ui-dist copy (`ui/vendor/swagger-ui/`), so API docs work without a CDN; `/redoc` disabled for the same reason
+- OpenAPI tags, summaries, descriptions, per-field descriptions and request examples on both apps
+- operator endpoints `GET /bookings` and `GET /bookings/{reservationId}` for the UI (additive; the guest-facing contract is unchanged)
+- CORS on the guest simulator for localhost origins so the UI and docs can call `:3001` directly
 
 Not done on purpose (time-box): browser UI, Docker, rate limiting, auth, metrics endpoint. They are the first things I would add with more time (see below).
 
@@ -317,3 +352,5 @@ Replace the JSON snapshot with a transactional DB or a durable queue/outbox (row
 - Guest ACK is best-effort and sent from a background task after `POST /messages` returns; if the API is down the ACK is logged as failed and the next retry re-ACKs. Pending ACK tasks are cancelled on guest shutdown.
 - The delivery worker is one process with in-process leases: `MAX_CONCURRENT_SENDS` uses a semaphore, not distributed locks; two API processes would need a file lock or a database.
 - Store format is versioned (`version: 1`) but there is no migration tool; a future incompatible shape fails fast with the file path.
+- The UI and docs pages have no auth (localhost only) and the simulator UI's operator view displays confirmation codes on purpose — the out-of-band proof is the guest inbox, not secrecy from the operator.
+- The guest simulator allows CORS from localhost origins only (`allow_origin_regex`), since the UI on `:3000` calls `:3001` directly.

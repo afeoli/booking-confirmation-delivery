@@ -6,6 +6,7 @@ under the store lock, and must never await network I/O.
 """
 from __future__ import annotations
 
+import copy
 import secrets
 from datetime import datetime, timezone
 from typing import Callable
@@ -121,6 +122,31 @@ def acknowledge(
     delivery["leaseOwner"] = None
     delivery["lastError"] = None
     return {"alreadyDelivered": False}
+
+
+def booking_summary(booking: dict) -> dict:
+    """Compact operator summary of one booking (no lease/message internals)."""
+    delivery = booking["delivery"]
+    return {
+        "reservationId": booking["reservationId"],
+        "guest": booking["guest"],
+        "confirmationCode": booking["confirmationCode"],
+        "createdAt": booking["createdAt"],
+        "deliveryStatus": delivery["status"],
+        "attempts": delivery["attempts"],
+        "lastError": delivery["lastError"],
+    }
+
+
+def booking_operator_view(booking: dict) -> dict:
+    """Full operator view: booking fields plus a copy of the delivery record."""
+    return {
+        "reservationId": booking["reservationId"],
+        "guest": booking["guest"],
+        "confirmationCode": booking["confirmationCode"],
+        "createdAt": booking["createdAt"],
+        "delivery": copy.deepcopy(booking["delivery"]),
+    }
 
 
 def summarize(state: dict) -> dict:

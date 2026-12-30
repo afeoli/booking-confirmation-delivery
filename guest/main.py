@@ -11,18 +11,39 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from api.logsetup import setup_logging
+from api.offline_docs import offline_swagger_ui_available, register_offline_swagger_ui
 from api.service import now_iso
 from guest.config import GuestConfig, load_guest_config
-from guest.models import Message, MessageReceipt, SimulateRequest
+from guest.models import (
+    GuestHealthResponse,
+    InboxResponse,
+    Message,
+    MessageReceipt,
+    ResetResponse,
+    SimulateRequest,
+    SimulateResponse,
+    SimulateState,
+)
 from guest.store import apply_simulate, load_guest_store, receive_message, reset_state
 
 log = logging.getLogger("pentice.guest")
+
+UI_DIR = Path(__file__).resolve().parent.parent / "ui"
+
+GUEST_DESCRIPTION = (
+    "The guest's device: it receives the confirmation out of band, stores each confirmation once "
+    "(dedupe by messageId, guard by confirmationCode) and sends an explicit ACK back to the booking "
+    "API. Fault switches make offline / lost-ACK / slow-ACK reproducible on demand."
+)
 
 
 async def send_ack(
@@ -80,13 +101,43 @@ def create_guest_app(cfg: GuestConfig | None = None) -> FastAPI:
             await client.aclose()
             log.info("guest_stopped")
 
+    local_docs = offline_swagger_ui_available(UI_DIR)
     app = FastAPI(
         title="Pentice Guest Device Simulator",
         version="1.0.0",
+        description=GUEST_DESCRIPTION,
+        openapi_tags=[
+            {"name": "Guest device", "description": "Delivery inbox, ACK behaviour and fault switches."},
+        ],
+        docs_url=None if local_docs else "/docs",
+        redoc_url=None,
         lifespan=lifespan,
     )
+    if local_docs:
+        register_offline_swagger_ui(app)
+        # The guest process serves the vendored swagger assets itself (only the vendor dir).
+        app.mount("/ui/vendor", StaticFiles(directory=UI_DIR / "vendor"), name="swagger-ui-vendor")
+    # The simulator UI and the API docs page (served from the API origin) call this service
+    # directly, so allow localhost origins.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origin_regex=r"^http://(127\.0\.0\.1|localhost)(:\d+)?$",
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
-    @app.post("/messages", response_model=MessageReceipt)
+    @app.post(
+        "/messages",
+        response_model=MessageReceipt,
+        tags=["Guest device"],
+        summary="Receive a confirmation delivery",
+        description=(
+            "Store the confirmation once and return 200 immediately; the ACK is sent afterwards from "
+            "a background task (never awaited here). While offline=true the guest returns 503 and "
+            "stores nothing. A 200 is not the ACK: only the separate ACK call ends retries."
+        ),
+        responses={503: {"description": "Guest device offline; nothing stored."}},
+    )
     async def receive(message: Message, request: Request) -> MessageReceipt:
         store = request.app.state.store
         settings = (await store.read())["simulate"]
@@ -131,35 +182,64 @@ def create_guest_app(cfg: GuestConfig | None = None) -> FastAPI:
             task.add_done_callback(ack_done)
         return MessageReceipt(received=True, duplicate=result["duplicate"])
 
-    @app.get("/inbox")
-    async def inbox(request: Request) -> dict:
+    @app.get(
+        "/inbox",
+        response_model=InboxResponse,
+        tags=["Guest device"],
+        summary="What the guest has received",
+        description=(
+            "One entry per confirmation, sorted by receipt time. duplicateDeliveries counts retries "
+            "that arrived with the same messageId and were acknowledged without being stored again."
+        ),
+    )
+    async def inbox(request: Request) -> InboxResponse:
         state = await request.app.state.store.read()
         messages = sorted(state["inbox"], key=lambda entry: entry["receivedAt"])
-        return {"count": len(messages), "messages": messages}
+        return InboxResponse(count=len(messages), messages=messages)
 
-    @app.post("/simulate")
-    async def simulate(body: SimulateRequest, request: Request) -> dict:
+    @app.post(
+        "/simulate",
+        response_model=SimulateResponse,
+        tags=["Guest device"],
+        summary="Set fault switches",
+        description=(
+            "Partial update of the fault switches (offline, dropAck, ackDelayMs). Switches persist "
+            "in the guest JSON file and survive a restart."
+        ),
+    )
+    async def simulate(body: SimulateRequest, request: Request) -> SimulateResponse:
         patch = body.model_dump()
         settings = await request.app.state.store.mutate(lambda state: apply_simulate(state, patch))
         log.info("simulate_updated %s", settings)
-        return {"simulate": settings}
+        return SimulateResponse(simulate=SimulateState(**settings))
 
-    @app.post("/reset")
-    async def reset(request: Request) -> dict:
+    @app.post(
+        "/reset",
+        response_model=ResetResponse,
+        tags=["Guest device"],
+        summary="Clear inbox, dedupe map and fault switches",
+        description="Useful between demo scenarios.",
+    )
+    async def reset(request: Request) -> ResetResponse:
         result = await request.app.state.store.mutate(reset_state)
         log.info("guest_reset %s", result)
-        return {"reset": True, **result}
+        return ResetResponse(reset=True, inboxCount=result["inboxCount"], simulate=SimulateState(**result["simulate"]))
 
-    @app.get("/health")
-    async def health(request: Request) -> dict:
+    @app.get(
+        "/health",
+        response_model=GuestHealthResponse,
+        tags=["Guest device"],
+        summary="Health, inbox count and current switches",
+    )
+    async def health(request: Request) -> GuestHealthResponse:
         state = await request.app.state.store.read()
-        return {
-            "status": "ok",
-            "service": "guest-simulator",
-            "inboxCount": len(state["inbox"]),
-            "simulate": state["simulate"],
-            "time": now_iso(),
-        }
+        return GuestHealthResponse(
+            status="ok",
+            service="guest-simulator",
+            inboxCount=len(state["inbox"]),
+            simulate=SimulateState(**state["simulate"]),
+            time=now_iso(),
+        )
 
     return app
 

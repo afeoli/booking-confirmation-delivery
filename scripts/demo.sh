@@ -118,6 +118,7 @@ GUEST_PID=$!
 wait_http "$GUEST/health"
 start_api
 say "both healthy"
+say "simulator UI: ${API}/ui/   API docs: ${API}/docs"
 
 step "1. POST /bookings  ->  202, no confirmation code in the response"
 request POST "$API/bookings" '{"reservationId":"R123","guest":"ana@example.com"}'

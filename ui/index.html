@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Booking flow simulator · Pentice</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">Pentice · Booking confirmation delivery <span class="tag">simulator</span></div>
+    <nav>
+      <a class="active" href="./">Booking flow</a>
+      <a href="/docs" target="_blank" rel="noreferrer">API docs (Swagger UI)</a>
+    </nav>
+  </header>
+
+  <main class="layout">
+    <section class="col">
+      <div class="card">
+        <h2><span class="step">1</span> Create booking</h2>
+        <p class="hint">POST /bookings on the booking API (:3000). The server generates a 5-character code, persists booking + code + pending delivery in one atomic write, and returns 202 without the code.</p>
+        <form id="booking-form" autocomplete="off">
+          <label class="field">
+            <span>reservationId</span>
+            <input id="reservationId" value="R123" required maxlength="100" placeholder="R123">
+          </label>
+          <label class="field">
+            <span>guest</span>
+            <input id="guest" value="ana@example.com" required maxlength="254" placeholder="ana@example.com">
+          </label>
+          <button type="submit" class="primary">Create booking</button>
+        </form>
+        <div id="booking-response" class="result"></div>
+      </div>
+
+      <div class="card">
+        <h2><span class="step">2</span> Guest device faults</h2>
+        <p class="hint">Fault switches on the guest simulator (:3001). Each switch calls POST /simulate; the switches persist in the guest JSON file.</p>
+        <div class="faults">
+          <label class="check"><input type="checkbox" id="f-offline"> <span>offline — return 503, store nothing</span></label>
+          <label class="check"><input type="checkbox" id="f-dropAck"> <span>dropAck — store the message, never send the ACK</span></label>
+          <label class="field inline">
+            <span>ackDelayMs</span>
+            <input id="f-ackDelay" type="number" min="0" max="60000" step="100" value="0">
+          </label>
+          <div class="row-actions">
+            <button type="button" id="fault-reset">Reset guest device</button>
+          </div>
+        </div>
+        <div id="fault-status" class="hint mono"></div>
+      </div>
+
+      <div class="card">
+        <h2><span class="step">3</span> How the flow works</h2>
+        <ol class="pipeline">
+          <li><strong>POST /bookings</strong><span>202, no code in the body</span></li>
+          <li><strong>Outbox</strong><span>booking + code + PENDING delivery, one write</span></li>
+          <li><strong>Worker</strong><span>claims under a lease, sends the code</span></li>
+          <li><strong>Guest /messages</strong><span>stores once, dedupes by messageId</span></li>
+          <li><strong>Guest ACK</strong><span>background POST to the API</span></li>
+          <li><strong>DELIVERED</strong><span>only a matching ACK ends retries</span></li>
+        </ol>
+        <p class="hint">Retries keep the same messageId, so the guest inbox shows one entry per confirmation and counts the retries it absorbed.</p>
+      </div>
+    </section>
+
+    <section class="col">
+      <div class="card">
+        <h2>Guest inbox <span id="inbox-count" class="badge neutral">0</span></h2>
+        <p class="hint">What the guest device actually received — the out-of-band proof. One entry per confirmation, however many HTTP retries arrived.</p>
+        <div id="inbox" class="list"><div class="empty">Loading…</div></div>
+      </div>
+
+      <div class="card">
+        <h2>Deliveries <span id="guest-state" class="muted small"></span></h2>
+        <p class="hint">Operator view from GET /bookings, polled every second: delivery status, attempt count and last transport error per booking.</p>
+        <div id="deliveries" class="list"><div class="empty">Loading…</div></div>
+      </div>
+    </section>
+  </main>
+
+  <script src="dom.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -8,25 +8,35 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Path as PathParam
+from fastapi.responses import RedirectResponse
+from fastapi.staticfiles import StaticFiles
 
 from .codes import CodeAllocationError, is_valid_code
 from .config import Config, load_config
 from .errors import Conflict, NotFound
 from .logsetup import setup_logging
+from .offline_docs import offline_swagger_ui_available, register_offline_swagger_ui
 from .models import (
     AckRequest,
     AckResponse,
     BookingAccepted,
     BookingDetails,
+    BookingListResponse,
     BookingRequest,
+    BookingSummary,
     HealthResponse,
+    OperatorBookingDetail,
 )
 from .service import (
     acknowledge,
+    booking_operator_view,
+    booking_summary,
     create_booking,
     ensure_state_shape,
     parse_iso,
@@ -38,6 +48,30 @@ from .store import JsonFileStore
 from .worker import delivery_loop
 
 log = logging.getLogger("pentice.api")
+
+UI_DIR = Path(__file__).resolve().parent.parent / "ui"
+
+OPENAPI_TAGS = [
+    {
+        "name": "Bookings",
+        "description": "Create a booking and read bookings back by confirmation code or reservation id.",
+    },
+    {
+        "name": "Delivery",
+        "description": "The guest's acknowledgement: the only event that ends retries and marks a delivery DELIVERED.",
+    },
+    {
+        "name": "Ops",
+        "description": "Liveness and counters for demos and tests.",
+    },
+]
+
+API_DESCRIPTION = (
+    "A booking creates a random 5-character confirmation code that is persisted with the booking "
+    "and delivered out-of-band to a simulated guest device. The guest acknowledges receipt; until it "
+    "does, a background worker retries the same stable messageId. No database: one JSON file, atomic "
+    "replace, async reads/writes."
+)
 
 
 def initial_state() -> dict:
@@ -84,13 +118,47 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             await client.aclose()
             log.info("api_stopped")
 
+    # /docs is served from vendored swagger-ui assets when present (works offline);
+    # otherwise FastAPI's default CDN-backed docs page is kept. /redoc is disabled so no
+    # page depends on a CDN.
+    local_docs = offline_swagger_ui_available(UI_DIR)
     app = FastAPI(
         title="Pentice Booking Confirmation Delivery",
         version="1.0.0",
+        description=API_DESCRIPTION,
+        openapi_tags=OPENAPI_TAGS,
+        docs_url=None if local_docs else "/docs",
+        redoc_url=None,
         lifespan=lifespan,
     )
+    if local_docs:
+        # Registered before GET /{code}: the catch-all would otherwise answer /docs with 404.
+        register_offline_swagger_ui(app)
 
-    @app.post("/bookings", response_model=BookingAccepted, response_model_exclude_none=True)
+    @app.post(
+        "/bookings",
+        response_model=BookingAccepted,
+        response_model_exclude_none=True,
+        status_code=202,
+        tags=["Bookings"],
+        summary="Create a booking",
+        description=(
+            "Validate the request, generate a unique 5-character code and persist the booking, the "
+            "code index entry and a PENDING delivery in one atomic write. The confirmation code is "
+            "never returned here — the worker delivers it to the guest out of band. A repeated POST "
+            "with the same reservationId and guest returns the existing booking (200, "
+            "idempotentReplay=true); the same id with a different guest returns 409."
+        ),
+        response_description="Booking accepted; delivery is pending out-of-band.",
+        responses={
+            200: {
+                "model": BookingAccepted,
+                "description": "Idempotent replay: same reservationId and guest, no new code or delivery.",
+            },
+            409: {"description": "reservationId already exists with a different guest."},
+            503: {"description": "Could not allocate a unique confirmation code."},
+        },
+    )
     async def create_booking_route(
         body: BookingRequest, request: Request, response: Response
     ) -> BookingAccepted:
@@ -126,7 +194,57 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             idempotentReplay=True if replay else None,
         )
 
-    @app.get("/health", response_model=HealthResponse)
+    @app.get(
+        "/bookings",
+        response_model=BookingListResponse,
+        tags=["Bookings"],
+        summary="List bookings (operator view)",
+        description=(
+            "Every persisted booking with its current delivery status, attempt count and last "
+            "transport error. This is what the simulator UI polls; it is an operator view, not "
+            "part of the guest-facing contract."
+        ),
+    )
+    async def list_bookings(request: Request) -> BookingListResponse:
+        state = await request.app.state.store.read()
+        summaries = sorted(
+            (booking_summary(booking) for booking in state["bookings"].values()),
+            key=lambda item: item["createdAt"],
+        )
+        return BookingListResponse(
+            count=len(summaries), bookings=[BookingSummary(**item) for item in summaries]
+        )
+
+    @app.get(
+        "/bookings/{reservationId}",
+        response_model=OperatorBookingDetail,
+        tags=["Bookings"],
+        summary="Booking + delivery record (operator view)",
+        description=(
+            "One booking with its complete durable delivery record: messageId, lease, attempts, "
+            "nextAttemptAt, ackedAt and lastError. Useful for explaining retries and crash recovery."
+        ),
+        responses={404: {"description": "reservationId not found."}},
+    )
+    async def get_booking_by_reservation(
+        request: Request,
+        reservationId: str = PathParam(
+            description="Reservation identifier supplied at creation", examples=["R123"]
+        ),
+    ) -> OperatorBookingDetail:
+        state = await request.app.state.store.read()
+        booking = state["bookings"].get(reservationId)
+        if booking is None:
+            raise HTTPException(status_code=404, detail="Booking not found")
+        return OperatorBookingDetail(**booking_operator_view(booking))
+
+    @app.get(
+        "/health",
+        response_model=HealthResponse,
+        tags=["Ops"],
+        summary="Health and counters",
+        description="Liveness plus booking/delivery counters, oldest pending age and the worker's last poll tick.",
+    )
     async def health(request: Request) -> HealthResponse:
         state = await request.app.state.store.read()
         summary = summarize(state)
@@ -146,8 +264,29 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             workerLastTickAt=status["lastTickAt"],
         )
 
-    @app.post("/confirmations/{code}/ack", response_model=AckResponse)
-    async def acknowledge_route(code: str, body: AckRequest, request: Request) -> AckResponse:
+    @app.post(
+        "/confirmations/{code}/ack",
+        response_model=AckResponse,
+        tags=["Delivery"],
+        summary="Guest acknowledges a confirmation",
+        description=(
+            "Called by the guest device after it stored the confirmation. Only an ACK whose "
+            "messageId matches the delivery's messageId marks it DELIVERED; a duplicate ACK is an "
+            "idempotent 200 with alreadyDelivered=true. A mismatched messageId or reservationId "
+            "returns 409."
+        ),
+        responses={
+            404: {"description": "Unknown or malformed confirmation code."},
+            409: {"description": "ACK does not match this confirmation (messageId / reservationId)."},
+        },
+    )
+    async def acknowledge_route(
+        body: AckRequest,
+        request: Request,
+        code: str = PathParam(
+            description="5-character confirmation code, uppercase [A-Z0-9]{5}", examples=["K7M2Q"]
+        ),
+    ) -> AckResponse:
         if not is_valid_code(code):
             raise HTTPException(status_code=404, detail="Confirmation code not found")
         now = utcnow()
@@ -178,9 +317,24 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             alreadyDelivered=result["alreadyDelivered"],
         )
 
-    # Declared last so /health and /confirmations/... are never captured by /{code}.
-    @app.get("/{code}", response_model=BookingDetails)
-    async def get_booking(code: str, request: Request) -> BookingDetails:
+    # Declared last so /health, /bookings and /confirmations/... are never captured by /{code}.
+    @app.get(
+        "/{code}",
+        response_model=BookingDetails,
+        tags=["Bookings"],
+        summary="Resolve a confirmation code",
+        description=(
+            "Resolve the 5-character confirmation code to the booking it belongs to. Codes are "
+            "case-sensitive [A-Z0-9]{5}; unknown or malformed codes return 404."
+        ),
+        responses={404: {"description": "Confirmation code not found."}},
+    )
+    async def get_booking(
+        request: Request,
+        code: str = PathParam(
+            description="5-character confirmation code, uppercase [A-Z0-9]{5}", examples=["K7M2Q"]
+        ),
+    ) -> BookingDetails:
         if not is_valid_code(code):
             raise HTTPException(status_code=404, detail="Confirmation code not found")
         state = await request.app.state.store.read()
@@ -195,6 +349,13 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             createdAt=booking["createdAt"],
             deliveryStatus=booking["delivery"]["status"],
         )
+
+    if UI_DIR.is_dir():
+        app.mount("/ui", StaticFiles(directory=UI_DIR, html=True), name="ui")
+
+        @app.get("/", include_in_schema=False)
+        async def root() -> RedirectResponse:
+            return RedirectResponse(url="/ui/")
 
     return app
 
